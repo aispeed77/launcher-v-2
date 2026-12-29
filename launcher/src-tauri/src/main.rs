@@ -1246,7 +1246,14 @@ async fn google_oauth_login(
                 .to_string()
         })?;
     if !token_response.status().is_success() {
-        return Err("Google rejected the authorization response. Confirm the desktop OAuth client is configured correctly.".into());
+        let status = token_response.status();
+        let body = token_response.text().await.unwrap_or_default();
+
+        return Err(format!(
+            "Google token exchange failed (HTTP {}): {}",
+            status,
+            body
+        ));
     }
     let google_tokens: GoogleTokenResponse = token_response
         .json()
