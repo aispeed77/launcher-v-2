@@ -481,10 +481,11 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
         <section className="rounded-xl border border-[#B8FF2C]/20 bg-[#B8FF2C]/[0.04] p-5">
           <h2 className="text-sm font-semibold text-[#F1F3F5]">Developer earnings</h2>
           <p className="mt-2 text-xs leading-relaxed text-[#98A2B3]">
-            Developers receive {DEVELOPER_REVENUE_SHARE_PERCENT}% of net receipts from completed paid wallet sales,
-            after discounts and applicable refunds, taxes, and payment-processing charges. Earnings are credited
-            immediately to the Developer Coins balance. Developer Coins are platform wallet credits and are not
-            redeemable for cash.
+            Developers receive {DEVELOPER_REVENUE_SHARE_PERCENT}% of net receipts from completed paid wallet sales.
+            For wallet purchases, the share is calculated from the final price after discounts and promotions.
+            Developer Coins are credited immediately as platform wallet credits and are not redeemable for cash.
+            Refunds, reversals, taxes, or payment-processing charges are not automatically reconciled by the current
+            wallet flow and may require manual adjustment.
           </p>
         </section>
         <div className="flex flex-wrap items-center gap-3 text-xs text-[#98A2B3]">
