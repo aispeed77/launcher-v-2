@@ -5,6 +5,7 @@ import type { User } from 'firebase/auth';
 import { Menu, X, Download, ShieldCheck } from 'lucide-react';
 import type { AnnouncementRecord, GameRecord, LauncherReleaseConfig, LibraryEntry, PromotionRecord } from '../shared/types.ts';
 import { auth, googleProvider } from './lib/firebase.ts';
+import { exaltApiUrl } from './lib/api.ts';
 import { ExaltLogo } from './components/ExaltLogo.tsx';
 import { NotificationsMenu } from './components/NotificationsMenu.tsx';
 import {
@@ -26,10 +27,16 @@ import { DeveloperPortalView } from './components/DeveloperPortalView.tsx';
 import { CommunityView } from './components/CommunityView.tsx';
 import { WalletView } from './components/WalletView.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
+import { PlayerProfileView } from './components/PlayerProfileView.tsx';
 import { getLegalDocument, getLegalPath, LegalView } from './components/LegalView.tsx';
 import type { LegalDocument } from './components/LegalView.tsx';
 
-type NavView = 'store' | 'community' | 'wallet' | 'developers' | 'admin';
+type NavView = 'store' | 'community' | 'wallet' | 'developers' | 'admin' | 'profile';
+
+function getPlayerProfileUid(pathname: string): string | null {
+  const match = pathname.match(/^\/profile\/([a-zA-Z0-9_-]{1,128})\/?$/);
+  return match?.[1] || null;
+}
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
   state = { hasError: false };
@@ -62,7 +69,8 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
 }
 
 export default function App() {
-  const [view, setView] = useState<NavView>('store');
+  const [profileUid, setProfileUid] = useState<string | null>(() => getPlayerProfileUid(window.location.pathname));
+  const [view, setView] = useState<NavView>(() => getPlayerProfileUid(window.location.pathname) ? 'profile' : 'store');
   const [legalDocument, setLegalDocument] = useState<LegalDocument | null>(() =>
     getLegalDocument(window.location.pathname)
   );
@@ -94,9 +102,15 @@ export default function App() {
   const [toast, setToast] = useState('');
 
   useEffect(() => {
-    const syncLegalPage = () => setLegalDocument(getLegalDocument(window.location.pathname));
-    window.addEventListener('popstate', syncLegalPage);
-    return () => window.removeEventListener('popstate', syncLegalPage);
+    const syncLocation = () => {
+      const nextProfileUid = getPlayerProfileUid(window.location.pathname);
+      setProfileUid(nextProfileUid);
+      setLegalDocument(getLegalDocument(window.location.pathname));
+      if (nextProfileUid) setView('profile');
+      else setView((current) => current === 'profile' ? 'store' : current);
+    };
+    window.addEventListener('popstate', syncLocation);
+    return () => window.removeEventListener('popstate', syncLocation);
   }, []);
 
   const games = useMemo(() => dbGames, [dbGames]);
@@ -245,9 +259,32 @@ export default function App() {
 
   function navigate(next: NavView) {
     if (next === 'admin' && !isAdmin) return;
-    if (window.location.pathname !== '/') window.history.pushState({}, '', '/');
+    if (next === 'profile') {
+      if (!user) {
+        void handleSignIn();
+        return;
+      }
+      const path = `/profile/${encodeURIComponent(user.uid)}`;
+      if (window.location.pathname !== path) window.history.pushState({}, '', path);
+      setProfileUid(user.uid);
+    } else {
+      if (window.location.pathname !== '/') window.history.pushState({}, '', '/');
+      setProfileUid(null);
+    }
     setLegalDocument(null);
     setView(next);
+    setSelectedGameId(null);
+    setMobileMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function navigateToPlayerProfile(uid: string) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) return;
+    const path = `/profile/${encodeURIComponent(uid)}`;
+    if (window.location.pathname !== path) window.history.pushState({}, '', path);
+    setProfileUid(uid);
+    setLegalDocument(null);
+    setView('profile');
     setSelectedGameId(null);
     setMobileMenuOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -256,6 +293,7 @@ export default function App() {
   function navigateLegal(document: LegalDocument) {
     const path = getLegalPath(document);
     if (window.location.pathname !== path) window.history.pushState({}, '', path);
+    setProfileUid(null);
     setLegalDocument(document);
     setSelectedGameId(null);
     setMobileMenuOpen(false);
@@ -310,9 +348,9 @@ export default function App() {
       return;
     }
     try {
-      const check = await fetch('/api/launcher/download', { method: 'HEAD' });
+      const check = await fetch(exaltApiUrl('/api/launcher/download'), { method: 'HEAD' });
       if (check.ok || check.redirected) {
-        triggerSetupDownload('/api/launcher/download');
+        triggerSetupDownload(exaltApiUrl('/api/launcher/download'));
         return;
       }
     } catch {
@@ -336,14 +374,19 @@ export default function App() {
     setPairingBusy(true);
     setPairingMsg('');
     try {
-      const idToken = await activeUser.getIdToken();
-      const resp = await fetch('/api/launcher/auth/approve', {
+      const idToken = await activeUser.getIdToken(true);
+      const firebaseRefreshToken = activeUser.refreshToken;
+      if (!firebaseRefreshToken) {
+        setPairingMsg('Could not access your secure session. Sign out and back in, then approve again.');
+        return;
+      }
+      const resp = await fetch(exaltApiUrl('/api/launcher/auth/approve'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${idToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ code: pairingCode }),
+        body: JSON.stringify({ code: pairingCode, firebaseRefreshToken }),
       });
       const parsed = await readJsonResponse<{ approved?: boolean; error?: string; displayName?: string }>(resp);
       if (!parsed.ok || !parsed.data?.approved) {
@@ -366,6 +409,7 @@ export default function App() {
   const navItems: Array<{ id: NavView; label: string }> = [
     { id: 'store', label: 'Store' },
     { id: 'community', label: 'Community' },
+    ...(user ? [{ id: 'profile' as const, label: 'Profile' }] : []),
     { id: 'wallet', label: 'Wallet' },
     ...(isAdmin ? [{ id: 'admin' as const, label: 'Admin' }] : []),
   ];
@@ -518,6 +562,16 @@ export default function App() {
               onOpenWallet={() => navigate('wallet')}
               onNotify={notify}
             />
+          ) : !legalDocument && view === 'profile' && profileUid ? (
+            <PlayerProfileView
+              uid={profileUid}
+              user={user}
+              games={games}
+              library={library}
+              onRequireSignIn={handleSignIn}
+              onNavigateCommunity={() => navigate('community')}
+              onNotify={notify}
+            />
           ) : !legalDocument && view === 'store' ? (
             <StorefrontView
               games={games}
@@ -565,6 +619,7 @@ export default function App() {
               onToggleWishlist={handleToggleWishlist}
               onLibraryChanged={() => loadUserData(user)}
               onNotify={notify}
+              onOpenProfile={navigateToPlayerProfile}
             />
           ) : null}
         </main>
@@ -695,6 +750,9 @@ export default function App() {
                     <p className="mt-1 font-mono text-2xl font-bold tracking-[0.2em] text-[#B8FF2C]">{pairingCode}</p>
                     <p className="mt-2 text-xs text-[#98A2B3]">
                       Only approve if you clicked Sign in with Google inside your EXALT Launcher.
+                    </p>
+                    <p className="mt-2 text-[11px] text-[#667085]">
+                      Approval links this device. Its refresh credential is stored in Windows Credential Manager.
                     </p>
                   </div>
 

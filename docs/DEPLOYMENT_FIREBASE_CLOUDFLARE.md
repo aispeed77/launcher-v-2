@@ -19,6 +19,7 @@ No VPS is required. Firebase Auth and Firestore are already provisioned and live
 2. Set build command to `npm run build` and output directory to `dist`.
 3. Add environment variables:
    - `FIREBASE_WEB_API_KEY` (public Web API key for Functions token verification)
+   - `VITE_EXALT_API_URL` (public HTTPS URL of the Node API; used by uploads, store transactions, and profiles)
    - `R2_PUBLIC_DOMAIN`
    - `WINDOWS_INSTALLER_URL` (set after step 4 below)
 
@@ -29,16 +30,19 @@ No VPS is required. Firebase Auth and Firestore are already provisioned and live
 
 ## 5. EXALT Launcher Google Sign-In
 
-The Tauri v2 Windows launcher uses Google's system-browser OAuth authorization-code flow with PKCE and a short-lived loopback callback on `127.0.0.1`. It exchanges the Google identity with Firebase Authentication; the Firebase refresh token is stored in Windows Credential Manager. The launcher sends only Firebase ID tokens over HTTPS to the existing EXALT API, where Firebase Admin verifies them.
+The Windows launcher starts a short-lived device pairing code and opens the web app in the system browser. After the signed-in user approves the code, the API transfers the Firebase refresh token once to the launcher, which stores it in Windows Credential Manager. Pairing state and opaque launcher sessions are shared through Firestore; sensitive session payloads are encrypted by the API.
 
 ### Firebase and Google setup
 
 1. In Firebase Console, enable **Authentication → Sign-in method → Google** for the project.
-2. In the same Google Cloud project, configure the OAuth consent screen and create an OAuth client of type **Desktop app**. Its public client ID must be the same value used by the launcher and backend. The launcher intentionally does not fall back to the web client ID in `firebase-applet-config.json`.
-3. Configure the Node backend on Cloud Run with `EXALT_GOOGLE_OAUTH_CLIENT_ID` and `EXALT_GOOGLE_OAUTH_CLIENT_SECRET`. Store the client secret in Cloud Run Secret Manager and expose it only to the server process. The backend exchanges the authorization code and PKCE verifier with Google, then returns only the Google ID token; the launcher never receives the client secret or Google refresh/access tokens.
-4. For GitHub Actions launcher builds, add repository Variables named `EXALT_GOOGLE_OAUTH_CLIENT_ID`, `EXALT_FIREBASE_API_KEY`, and `EXALT_FIREBASE_PROJECT_ID`. Do not pass `EXALT_GOOGLE_OAUTH_CLIENT_SECRET` to GitHub Actions or the launcher build. The Windows build workflow validates that the public Desktop OAuth client ID is configured.
-5. The public Firebase API key and project ID default to `firebase-applet-config.json`. They can be overridden at build time with `EXALT_FIREBASE_API_KEY` and `EXALT_FIREBASE_PROJECT_ID`. These are client settings, not service-account credentials.
-6. Deploy the updated Node backend before rebuilding the launcher. For local Windows builds, set the public client settings in the shell before running `npm run build` from `launcher`.
+2. Configure the Node backend on Cloud Run with `EXALT_LAUNCHER_PAIRING_ENCRYPTION_KEY` as a Secret Manager secret. Generate a fresh 32-byte key encoded as base64 (for example, with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`). Do not commit the value or share it with the frontend or launcher.
+3. Grant the Cloud Run runtime service account Firestore read/write access to the configured database. The API uses Firestore Admin SDK transactions to coordinate one-time pairing approvals and to persist encrypted launcher sessions across instances.
+4. Configure Firestore TTL policies on the `expiresAt` timestamp field in both `launcherPairings` and `launcherSessions`. The API enforces expiry itself; TTL removes expired records asynchronously.
+5. For GitHub Actions launcher builds, add repository Variables named `EXALT_GOOGLE_OAUTH_CLIENT_ID`, `EXALT_FIREBASE_API_KEY`, and `EXALT_FIREBASE_PROJECT_ID`. Do not pass `EXALT_GOOGLE_OAUTH_CLIENT_SECRET` or the pairing encryption key to GitHub Actions or the launcher build.
+6. The public Firebase API key and project ID default to `firebase-applet-config.json`. They can be overridden at build time with `EXALT_FIREBASE_API_KEY` and `EXALT_FIREBASE_PROJECT_ID`. These are client settings, not service-account credentials.
+7. Deploy the updated Node backend before rebuilding the launcher. For local Windows builds, set the public client settings in the shell before running `npm run build` from `launcher`.
+
+The legacy `/api/launcher/auth/google/exchange` endpoint, if used, needs `EXALT_GOOGLE_OAUTH_CLIENT_ID` and `EXALT_GOOGLE_OAUTH_CLIENT_SECRET` on the backend only. The browser-based device-pairing flow does not put the client secret in the launcher.
 
 ### Backend identity and profile storage
 
@@ -47,9 +51,13 @@ The Node backend (`server.ts`) must be deployed as the existing HTTPS Cloud Run 
 - On Cloud Run, use the runtime service account with Firebase Authentication user-read permissions and Firestore/Datastore write permissions. Application Default Credentials are used automatically; do not deploy a service-account key file.
 - Configure `FIREBASE_PROJECT_ID` and `FIREBASE_DATABASE_ID` on the backend. This project uses the named Firestore database ID in `firebase-applet-config.json`, not `(default)`; the backend now falls back to that file's database ID when the environment variable is omitted.
 - For local backend development, set `FIREBASE_PROJECT_ID` and either `GOOGLE_APPLICATION_CREDENTIALS` to a service-account JSON file outside the repository or `FIREBASE_SERVICE_ACCOUNT_JSON` to its JSON contents. Never add a service-account key or OAuth client secret to source control or the distributed launcher.
-- The launcher currently sends requests to `EXALT_SERVER_URL` in `launcher/ui/app.js`. Deploy the Node backend at that HTTPS URL or update the constant before building the launcher. Cloudflare Pages environment variables do not configure this separate Cloud Run service.
-- After deploying the updated rules, verify `/api/launcher/auth/direct` can create a profile in that named Firestore database. Firebase Admin bypasses client rules for writes; client rules still restrict profile reads to the owner.
-- Keep the API reachable only over HTTPS in production. Its existing launcher auth endpoints use opaque sessions; Firebase ID tokens and their refresh token are not stored in launcher local storage. Launcher server sessions are memory-only and are recreated securely from the Windows Credential Manager session after a server restart.
+- The launcher sends requests to `EXALT_SERVER_URL` in `launcher/ui/app.js`. Deploy the Node backend at that HTTPS URL or update the constant before building the launcher. Cloudflare Pages environment variables do not configure this separate Cloud Run service.
+- Verify device pairing across separate backend instances: start a code on the launcher, approve it in the browser, and poll from the launcher. Confirm the approved account can load its library, then restart the launcher and verify it restores the session from Windows Credential Manager.
+- Keep the API reachable only over HTTPS in production. The browser approval endpoint verifies the Firebase refresh token against the signed-in account. The API encrypts session records and the one-time pairing credential in Firestore; the launcher strips the refresh token before writing its opaque session to local storage and keeps the persistent credential only in Windows Credential Manager.
+
+### Wallet purchases and game gifts
+
+Paid game purchases and free/paid game gifts are submitted to the Node API at `/api/store/purchases` and `/api/store/gifts`. The API requires a verified Firebase ID token and performs price/promo validation, wallet debit, order and developer-ledger writes, library ownership, and gift creation with Firebase Admin in Firestore transactions. The web app calls these same-origin routes, so production routing must send `/api/store/*` to the deployed Node backend. Deploy the updated `server.ts` before enabling the new purchase flow; the backend needs the same Firebase Admin credentials and named database configuration described above. No wallet or order writes for purchases or gifts are made directly by the browser.
 
 ### Tauri permissions and Windows build
 
@@ -69,4 +77,4 @@ Use `npm run build` instead to create the Windows installer. The GitHub Actions 
 
 ### Authentication test checklist
 
-With Google configured, Firebase Authentication enabled, the Admin SDK credentials set on the backend, and the backend served over HTTPS, test first-time registration, existing-account login, account switching, restart/automatic refresh, logout, denied/cancelled consent, invalid or revoked sessions, and offline/network failure. Also confirm that the browser returns to EXALT through the loopback callback in the packaged `.exe`, not only with `tauri dev`.
+With Google configured, Firebase Authentication enabled, the Admin SDK credentials and pairing encryption key set on the backend, Firestore TTL policies configured, and the backend served over HTTPS, test approval, expired/used codes, wrong-account approval, cross-instance polling, restart/automatic refresh, logout, invalid or revoked sessions, and offline/network failure. Confirm the refresh credential is present in Windows Credential Manager and absent from launcher local storage.

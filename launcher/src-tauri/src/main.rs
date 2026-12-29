@@ -1125,6 +1125,19 @@ fn firebase_refresh_entry() -> Result<keyring::Entry, String> {
 }
 
 #[tauri::command]
+fn store_firebase_refresh_token(refresh_token: String) -> Result<(), String> {
+    let refresh_token = refresh_token.trim();
+    if refresh_token.len() < 20 || refresh_token.len() > 4096 {
+        return Err("The received Firebase session credential is invalid.".into());
+    }
+    firebase_refresh_entry()?
+        .set_password(refresh_token)
+        .map_err(|error| {
+            format!("Could not save the session in Windows Credential Manager: {error}")
+        })
+}
+
+#[tauri::command]
 async fn google_oauth_login(
     state: String,
     code_verifier: String,
@@ -1582,6 +1595,7 @@ fn main() {
             open_external_url,
             google_oauth_login,
             refresh_firebase_id_token,
+            store_firebase_refresh_token,
             clear_firebase_session,
             update_discord_presence,
             clear_discord_presence

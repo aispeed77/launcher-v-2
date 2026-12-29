@@ -41,6 +41,7 @@ import {
   submitReview,
   unlockAchievement,
 } from '../lib/store.ts';
+import { exaltApiUrl } from '../lib/api.ts';
 import { DISTRIBUTION_LABELS } from '../data/catalog.ts';
 import { GameCover } from './GameCover.tsx';
 import { getVideoEmbedUrl } from '../lib/media.ts';
@@ -293,7 +294,7 @@ export function GameDetailView({
     setLauncherBusy(true);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch(`/api/games/${encodeURIComponent(game.id)}/launcher-ticket`, {
+      const resp = await fetch(exaltApiUrl(`/api/games/${encodeURIComponent(game.id)}/launcher-ticket`), {
         method: 'POST',
         headers: { Authorization: `Bearer ${idToken}` },
       });

@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
 import { ADMIN_EMAIL, db, handleFirestoreError, OperationType } from './firebase.ts';
+import { exaltApiUrl } from './api.ts';
 import type {
   AcceptedFriendSummary,
   AdminUserSummary,
@@ -42,6 +43,9 @@ import type {
   LibraryEntry,
   NotificationRecord,
   NotificationType,
+  PlayerProfileRecord,
+  PlayerProfileUpdate,
+  PlayerSocialLinks,
   PromotionRecord,
   PublicPlayerSummary,
   RegionCode,
@@ -65,6 +69,40 @@ import {
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, BLUEPRINT_LIMITS.idMax);
   return cleaned || `id_${Date.now()}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function postStoreApi(
+  user: User,
+  endpoint: 'purchases' | 'gifts',
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const idToken = await user.getIdToken();
+  const response = await fetch(exaltApiUrl(`/api/store/${endpoint}`), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  let responseBody: unknown;
+  try {
+    responseBody = await response.json();
+  } catch {
+    throw new Error(`Store API returned an invalid response (HTTP ${response.status}).`);
+  }
+  if (!isRecord(responseBody)) {
+    throw new Error(`Store API returned an invalid response (HTTP ${response.status}).`);
+  }
+  if (!response.ok) {
+    throw new Error(typeof responseBody.error === 'string' ? responseBody.error : 'The store request could not be completed.');
+  }
+  return responseBody;
 }
 
 function mapSpecs(raw: unknown): SystemSpecs | undefined {
@@ -120,6 +158,147 @@ export async function syncUserAccount(user: User, region: RegionCode = 'GLOBAL')
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, userPath);
+  }
+}
+
+function isPlayerProfileVisibility(value: unknown): value is PlayerProfileRecord['visibility'] {
+  return value === 'public' || value === 'friends' || value === 'private';
+}
+
+function isRegionCode(value: unknown): value is RegionCode {
+  return value === 'GLOBAL' || value === 'KE' || value === 'NG' || value === 'ZA' || value === 'GH' || value === 'EU';
+}
+
+function mapProfileGames(value: unknown): PlayerProfileRecord['ownedGames'] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.title !== 'string') return [];
+    return [{
+      id: entry.id,
+      title: entry.title,
+      coverImage: typeof entry.coverImage === 'string' ? entry.coverImage : undefined,
+      logoUrl: typeof entry.logoUrl === 'string' ? entry.logoUrl : undefined,
+    }];
+  });
+}
+
+function mapProfileAchievements(value: unknown): PlayerProfileRecord['achievements'] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.title !== 'string') return [];
+    const pointsReward = Number(entry.pointsReward);
+    return [{
+      id: entry.id,
+      title: entry.title,
+      pointsReward: Number.isFinite(pointsReward) ? pointsReward : 0,
+    }];
+  });
+}
+
+export async function fetchPlayerProfile(uid: string, viewer?: User | null): Promise<PlayerProfileRecord> {
+  const headers: Record<string, string> = {};
+  if (viewer) headers.Authorization = `Bearer ${await viewer.getIdToken()}`;
+  const response = await fetch(exaltApiUrl(`/api/profiles/${encodeURIComponent(uid)}`), { headers });
+
+  let responseBody: unknown;
+  try {
+    responseBody = await response.json();
+  } catch {
+    throw new Error(`Player profile returned an invalid response (HTTP ${response.status}).`);
+  }
+  if (!isRecord(responseBody)) {
+    throw new Error(`Player profile returned an invalid response (HTTP ${response.status}).`);
+  }
+  if (!response.ok) {
+    throw new Error(typeof responseBody.error === 'string' ? responseBody.error : 'Unable to load this player profile.');
+  }
+
+  const rawLinks = isRecord(responseBody.socialLinks) ? responseBody.socialLinks : {};
+  const socialLinks: PlayerSocialLinks = {
+    ...(typeof rawLinks.website === 'string' ? { website: rawLinks.website } : {}),
+    ...(typeof rawLinks.discord === 'string' ? { discord: rawLinks.discord } : {}),
+    ...(typeof rawLinks.twitch === 'string' ? { twitch: rawLinks.twitch } : {}),
+    ...(typeof rawLinks.youtube === 'string' ? { youtube: rawLinks.youtube } : {}),
+  };
+  const friendStatus = responseBody.friendStatus === 'pending_sent' ||
+    responseBody.friendStatus === 'pending_received' ||
+    responseBody.friendStatus === 'accepted'
+    ? responseBody.friendStatus
+    : 'none';
+
+  return {
+    uid: typeof responseBody.uid === 'string' ? responseBody.uid : uid,
+    displayName: typeof responseBody.displayName === 'string' ? responseBody.displayName : 'EXALT Player',
+    handle: typeof responseBody.handle === 'string' ? responseBody.handle : uid.slice(0, 8),
+    avatarUrl: typeof responseBody.avatarUrl === 'string' ? responseBody.avatarUrl : undefined,
+    bio: typeof responseBody.bio === 'string' ? responseBody.bio : undefined,
+    region: isRegionCode(responseBody.region) ? responseBody.region : 'GLOBAL',
+    visibility: isPlayerProfileVisibility(responseBody.visibility) ? responseBody.visibility : 'public',
+    socialLinks,
+    currentlyPlayingGameId: typeof responseBody.currentlyPlayingGameId === 'string'
+      ? responseBody.currentlyPlayingGameId
+      : undefined,
+    currentlyPlaying: mapProfileGames(responseBody.currentlyPlaying ? [responseBody.currentlyPlaying] : [])[0],
+    showOwnedGames: responseBody.showOwnedGames !== false,
+    showWishlist: responseBody.showWishlist !== false,
+    showAchievements: responseBody.showAchievements !== false,
+    showCurrentlyPlaying: responseBody.showCurrentlyPlaying !== false,
+    showSocialLinks: responseBody.showSocialLinks !== false,
+    ownedGames: mapProfileGames(responseBody.ownedGames),
+    wishlist: mapProfileGames(responseBody.wishlist),
+    achievements: mapProfileAchievements(responseBody.achievements),
+    friendStatus,
+  };
+}
+
+export async function updatePlayerProfile(user: User, profile: PlayerProfileUpdate): Promise<void> {
+  if (!user.emailVerified) {
+    throw new Error('Verify your email address before editing your profile.');
+  }
+  const displayName = profile.displayName.trim();
+  const handle = profile.handle.trim();
+  if (displayName.length < 2 || displayName.length > 60) {
+    throw new Error('Nickname must be between 2 and 60 characters.');
+  }
+  if (!/^[a-zA-Z0-9_-]{2,32}$/.test(handle)) {
+    throw new Error('Username must be 2–32 letters, numbers, underscores, or hyphens.');
+  }
+
+  const socialLinks: PlayerSocialLinks = {};
+  for (const key of ['website', 'discord', 'twitch', 'youtube'] as const) {
+    const value = profile.socialLinks[key]?.trim();
+    if (!value) continue;
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error(`Enter a full HTTPS URL for ${key}.`);
+    }
+    if (url.protocol !== 'https:' || url.username || url.password || value.length > 300) {
+      throw new Error(`Enter a valid HTTPS URL for ${key}.`);
+    }
+    socialLinks[key] = url.toString();
+  }
+
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      displayName,
+      handle,
+      avatarUrl: profile.avatarUrl.trim().slice(0, 500),
+      bio: profile.bio.trim().slice(0, 400),
+      region: profile.region,
+      visibility: profile.visibility,
+      socialLinks,
+      currentlyPlayingGameId: profile.currentlyPlayingGameId,
+      showOwnedGames: profile.showOwnedGames,
+      showWishlist: profile.showWishlist,
+      showAchievements: profile.showAchievements,
+      showCurrentlyPlaying: profile.showCurrentlyPlaying,
+      showSocialLinks: profile.showSocialLinks,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}`);
   }
 }
 
@@ -1874,160 +2053,24 @@ export async function purchaseGameWithWallet(
     throw new Error('Please verify your email address before purchasing games.');
   }
   const cleanPromoCode = rawPromoCode?.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '') || '';
-  const sellerUid = sanitizeId(game.developerUid);
-  const buyerWalletRef = doc(db, 'wallets', user.uid);
-  const sellerWalletRef = doc(db, 'developerWallets', sellerUid);
-  const gameRef = doc(db, 'games', sanitizeId(game.id));
-  const orderId = sanitizeId(`ord_${Date.now().toString(36)}_${user.uid.slice(0, 6)}`);
-  const orderRef = doc(db, 'orders', orderId);
-  const txId = sanitizeId(`tx_p_${orderId}`);
-  const txRef = doc(db, 'walletTransactions', txId);
-  const coinEventRef = doc(db, 'developerCoinEvents', orderId);
-  const libRef = doc(db, 'libraryItems', sanitizeId(`${user.uid}_${game.id}`));
-  const receiptCode = `EXLT-ORD-${Date.now().toString(36).toUpperCase()}`;
-
-  // Ensure buyer wallet exists
-  const buyerSnap = await getDoc(buyerWalletRef);
-  if (!buyerSnap.exists()) {
-    await setDoc(buyerWalletRef, {
-      userId: user.uid,
-      balanceUsd: 0,
-      pointsBalance: 0,
-      lifetimePointsEarned: 0,
-      currency: 'USD',
-      depositsEnabled: false,
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  let promoDiscountPercent = 0;
-  let validPromoCode = '';
-  if (cleanPromoCode) {
-    const promo = await fetchPromotionByCode(cleanPromoCode);
-    if (!promo) {
-      throw new Error('Promo code is invalid, paused, or expired.');
-    }
-    promoDiscountPercent = promo.discountPercent;
-    validPromoCode = promo.code;
-  }
-
-  const result = await runTransaction(db, async (tx) => {
-    const gSnap = await tx.get(gameRef);
-    if (!gSnap.exists()) throw new Error('This release is no longer available.');
-    const gData = gSnap.data();
-    const basePrice = Number(gData.priceUsd || 0);
-    const salePct = Number(gData.discountPercent || 0);
-    const finalAmountUsd = getEffectivePriceUsd({ priceUsd: basePrice, discountPercent: salePct }, promoDiscountPercent);
-    if (finalAmountUsd <= 0) {
-      throw new Error('This release is free — use Claim free instead.');
-    }
-
-    const wSnap = await tx.get(buyerWalletRef);
-    const wData = wSnap.exists() ? wSnap.data() : { balanceUsd: 0, pointsBalance: 0, lifetimePointsEarned: 0 };
-    const currentUsd = Number(wData.balanceUsd || 0);
-    if (currentUsd < finalAmountUsd) {
-      throw new Error(`Insufficient wallet balance (${formatKsh(currentUsd)}). Redeem a EXALT voucher to add funds.`);
-    }
-
-    const sellerSnap = await tx.get(sellerWalletRef);
-    const libSnap = await tx.get(libRef);
-    if (libSnap.exists() && libSnap.data().ownershipStatus === 'owned') {
-      throw new Error('You already own this release in your library.');
-    }
-    const coinsAwarded = Math.round(finalAmountUsd * DEVELOPER_COINS_PER_USD);
-    const orderPayload: Record<string, unknown> = {
-      userId: user.uid,
-      gameId: sanitizeId(game.id),
-      gameTitle: game.title.slice(0, 100),
-      amountUsd: finalAmountUsd,
-      currency: 'USD',
-      localAmount: finalAmountUsd,
-      paymentMethod: 'wallet_balance',
-      paymentStatus: 'paid',
-      sellerUid,
-      developerCoinsEarned: coinsAwarded,
-      receiptCode,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (validPromoCode) orderPayload.discountCode = validPromoCode;
-
-    tx.set(orderRef, orderPayload);
-    tx.set(txRef, {
-      txId,
-      userId: user.uid,
-      txType: 'purchase',
-      amountUsd: Number((-finalAmountUsd).toFixed(2)),
-      points: 0,
-      description: `Purchased ${game.title.slice(0, 90)}${validPromoCode ? ` (${validPromoCode})` : ''}`,
-      refId: orderId,
-      createdAt: serverTimestamp(),
-    });
-    tx.update(buyerWalletRef, {
-      balanceUsd: Number((currentUsd - finalAmountUsd).toFixed(2)),
-      lastTxId: txId,
-      updatedAt: serverTimestamp(),
-    });
-    tx.set(coinEventRef, {
-      orderId,
-      developerUid: sellerUid,
-      buyerUid: user.uid,
-      gameId: sanitizeId(game.id),
-      gameTitle: game.title.slice(0, 100),
-      amountUsd: finalAmountUsd,
-      coinsEarned: coinsAwarded,
-      createdAt: serverTimestamp(),
-    });
-    if (!sellerSnap.exists()) {
-      tx.set(sellerWalletRef, {
-        developerUid: sellerUid,
-        coinsBalance: coinsAwarded,
-        lifetimeCoinsEarned: coinsAwarded,
-        totalSalesCount: 1,
-        grossRevenueUsd: finalAmountUsd,
-        lastOrderId: orderId,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const sData = sellerSnap.data();
-      tx.update(sellerWalletRef, {
-        coinsBalance: Number(sData.coinsBalance || 0) + coinsAwarded,
-        lifetimeCoinsEarned: Number(sData.lifetimeCoinsEarned || 0) + coinsAwarded,
-        totalSalesCount: Number(sData.totalSalesCount || 0) + 1,
-        grossRevenueUsd: Number((Number(sData.grossRevenueUsd || 0) + finalAmountUsd).toFixed(2)),
-        lastOrderId: orderId,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    if (!libSnap.exists()) {
-      tx.set(libRef, {
-        userId: user.uid,
-        gameId: sanitizeId(game.id),
-        gameTitle: game.title.slice(0, 100),
-        coverImage: (game.coverImage || '').slice(0, 500),
-        ownershipStatus: 'owned',
-        installed: false,
-        favorite: false,
-        playtimeMinutes: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      tx.update(libRef, {
-        ownershipStatus: 'owned',
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    return { orderId, amountUsd: finalAmountUsd, coinsAwarded };
+  const requestId = crypto.randomUUID().replace(/-/g, '');
+  const response = await postStoreApi(user, 'purchases', {
+    gameId: sanitizeId(game.id),
+    requestId,
+    ...(cleanPromoCode ? { promoCode: cleanPromoCode } : {}),
   });
+  const orderId = typeof response.orderId === 'string' ? response.orderId : '';
+  const amountUsd = Number(response.amountUsd);
+  const coinsAwarded = Number(response.coinsAwarded);
+  if (!orderId || !Number.isFinite(amountUsd) || !Number.isFinite(coinsAwarded)) {
+    throw new Error('Store API returned an invalid purchase confirmation.');
+  }
 
   await unlockAchievement(user, 'first_claim', game.id);
   if (game.releaseKind === 'app' || game.genre === 'App' || game.genre === 'Tools') {
     await unlockAchievement(user, 'app_runner', game.id);
   }
-  return result;
+  return { orderId, amountUsd, coinsAwarded };
 }
 
 export async function fetchLauncherReleaseConfig(): Promise<LauncherReleaseConfig | null> {
@@ -2487,6 +2530,7 @@ export async function fetchGameGifts(uid: string): Promise<GameGiftRecord[]> {
         gameId: String(d.gameId || ''),
         gameTitle: String(d.gameTitle || 'Game'),
         coverImage: d.coverImage ? String(d.coverImage) : undefined,
+        logoUrl: d.logoUrl ? String(d.logoUrl) : undefined,
         message: d.message ? String(d.message) : undefined,
         amountUsd: Number(d.amountUsd || 0),
         paymentMethod: d.paymentMethod === 'wallet_balance' ? 'wallet_balance' : 'free',
@@ -2519,178 +2563,18 @@ export async function sendGameGift(
   const toName = (recipient.displayName || 'Player').slice(0, 60);
   const cleanMessage = (rawMessage || '').trim().slice(0, 240);
   const safeGameId = sanitizeId(game.id);
-  const giftId = sanitizeId(`gft_${Date.now().toString(36)}_${user.uid.slice(0, 6)}`);
-  const giftRef = doc(db, 'gameGifts', giftId);
-  const priceUsd = getEffectivePriceUsd(game, 0);
-
-  if (priceUsd <= 0) {
-    const payload: Record<string, unknown> = {
-      fromUid: user.uid,
-      fromName,
-      toUid,
-      toName,
-      gameId: safeGameId,
-      gameTitle: game.title.slice(0, 100),
-      amountUsd: 0,
-      paymentMethod: 'free',
-      status: 'pending',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (game.coverImage) payload.coverImage = game.coverImage.slice(0, 500);
-    if (cleanMessage) payload.message = cleanMessage;
-    try {
-      await setDoc(giftRef, payload);
-      await createNotification({
-        userId: toUid,
-        fromUid: user.uid,
-        fromName,
-        type: 'game_gift',
-        title: `Gift from ${fromName}`,
-        body: cleanMessage
-          ? `${fromName} gifted you ${game.title.slice(0, 60)}: "${cleanMessage.slice(0, 140)}"`
-          : `${fromName} gifted you ${game.title.slice(0, 60)} on EXALT!`,
-        refId: giftId,
-        gameId: safeGameId,
-      }).catch(() => undefined);
-      return { giftId, amountUsd: 0, paymentMethod: 'free' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `gameGifts/${giftId}`);
-    }
-  }
-
-  // Paid game gift using atomic EXALT Wallet transaction (silent developer credit behind the scenes)
-  const sellerUid = sanitizeId(game.developerUid);
-  const buyerWalletRef = doc(db, 'wallets', user.uid);
-  const sellerWalletRef = doc(db, 'developerWallets', sellerUid);
-  const gameRef = doc(db, 'games', safeGameId);
-  const orderId = sanitizeId(`ord_g_${Date.now().toString(36)}_${user.uid.slice(0, 5)}`);
-  const orderRef = doc(db, 'orders', orderId);
-  const txId = sanitizeId(`tx_g_${orderId}`);
-  const txRef = doc(db, 'walletTransactions', txId);
-  const coinEventRef = doc(db, 'developerCoinEvents', orderId);
-  const receiptCode = `EXLT-GFT-${Date.now().toString(36).toUpperCase()}`;
-
-  const buyerSnap = await getDoc(buyerWalletRef);
-  if (!buyerSnap.exists()) {
-    await setDoc(buyerWalletRef, {
-      userId: user.uid,
-      balanceUsd: 0,
-      pointsBalance: 0,
-      lifetimePointsEarned: 0,
-      currency: 'USD',
-      depositsEnabled: false,
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  const finalAmount = await runTransaction(db, async (tx) => {
-    const gSnap = await tx.get(gameRef);
-    if (!gSnap.exists()) throw new Error('This game is no longer available.');
-    const gData = gSnap.data();
-    const basePrice = Number(gData.priceUsd || 0);
-    const salePct = Number(gData.discountPercent || 0);
-    const finalAmountUsd = getEffectivePriceUsd({ priceUsd: basePrice, discountPercent: salePct }, 0);
-    if (finalAmountUsd <= 0) {
-      throw new Error('This title is currently free — send it as a free gift instead.');
-    }
-
-    const wSnap = await tx.get(buyerWalletRef);
-    const wData = wSnap.exists() ? wSnap.data() : { balanceUsd: 0 };
-    const currentUsd = Number(wData.balanceUsd || 0);
-    if (currentUsd < finalAmountUsd) {
-      throw new Error(`Insufficient wallet balance (${formatKsh(currentUsd)}). Redeem a voucher to top up.`);
-    }
-
-    const sellerSnap = await tx.get(sellerWalletRef);
-    const coinsAwarded = Math.round(finalAmountUsd * DEVELOPER_COINS_PER_USD);
-
-    tx.set(orderRef, {
-      userId: user.uid,
-      gameId: safeGameId,
-      gameTitle: game.title.slice(0, 100),
-      amountUsd: finalAmountUsd,
-      currency: 'USD',
-      localAmount: finalAmountUsd,
-      paymentMethod: 'wallet_balance',
-      paymentStatus: 'paid',
-      sellerUid,
-      developerCoinsEarned: coinsAwarded,
-      receiptCode,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    tx.set(txRef, {
-      txId,
-      userId: user.uid,
-      txType: 'purchase',
-      amountUsd: Number((-finalAmountUsd).toFixed(2)),
-      points: 0,
-      description: `Gift: ${game.title.slice(0, 60)} for ${toName.slice(0, 30)}`,
-      refId: orderId,
-      createdAt: serverTimestamp(),
-    });
-
-    tx.update(buyerWalletRef, {
-      balanceUsd: Number((currentUsd - finalAmountUsd).toFixed(2)),
-      lastTxId: txId,
-      updatedAt: serverTimestamp(),
-    });
-
-    tx.set(coinEventRef, {
-      orderId,
-      developerUid: sellerUid,
-      buyerUid: user.uid,
-      gameId: safeGameId,
-      gameTitle: game.title.slice(0, 100),
-      amountUsd: finalAmountUsd,
-      coinsEarned: coinsAwarded,
-      createdAt: serverTimestamp(),
-    });
-
-    if (!sellerSnap.exists()) {
-      tx.set(sellerWalletRef, {
-        developerUid: sellerUid,
-        coinsBalance: coinsAwarded,
-        lifetimeCoinsEarned: coinsAwarded,
-        totalSalesCount: 1,
-        grossRevenueUsd: finalAmountUsd,
-        lastOrderId: orderId,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const sData = sellerSnap.data();
-      tx.update(sellerWalletRef, {
-        coinsBalance: Number(sData.coinsBalance || 0) + coinsAwarded,
-        lifetimeCoinsEarned: Number(sData.lifetimeCoinsEarned || 0) + coinsAwarded,
-        totalSalesCount: Number(sData.totalSalesCount || 0) + 1,
-        grossRevenueUsd: Number((Number(sData.grossRevenueUsd || 0) + finalAmountUsd).toFixed(2)),
-        lastOrderId: orderId,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const giftPayload: Record<string, unknown> = {
-      fromUid: user.uid,
-      fromName,
-      toUid,
-      toName,
-      gameId: safeGameId,
-      gameTitle: game.title.slice(0, 100),
-      amountUsd: finalAmountUsd,
-      paymentMethod: 'wallet_balance',
-      orderId,
-      status: 'pending',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (game.coverImage) giftPayload.coverImage = game.coverImage.slice(0, 500);
-    if (cleanMessage) giftPayload.message = cleanMessage;
-    tx.set(giftRef, giftPayload);
-
-    return finalAmountUsd;
+  const response = await postStoreApi(user, 'gifts', {
+    gameId: safeGameId,
+    recipientUid: toUid,
+    requestId: crypto.randomUUID().replace(/-/g, ''),
+    ...(cleanMessage ? { message: cleanMessage } : {}),
   });
+  const giftId = typeof response.giftId === 'string' ? response.giftId : '';
+  const amountUsd = Number(response.amountUsd);
+  const paymentMethod = response.paymentMethod === 'wallet_balance' ? 'wallet_balance' : 'free';
+  if (!giftId || !Number.isFinite(amountUsd) || (response.paymentMethod !== 'free' && response.paymentMethod !== 'wallet_balance')) {
+    throw new Error('Store API returned an invalid gift confirmation.');
+  }
 
   await createNotification({
     userId: toUid,
@@ -2705,7 +2589,7 @@ export async function sendGameGift(
     gameId: safeGameId,
   }).catch(() => undefined);
 
-  return { giftId, amountUsd: finalAmount, paymentMethod: 'wallet_balance' };
+  return { giftId, amountUsd, paymentMethod };
 }
 
 export async function respondToGameGift(
@@ -2728,6 +2612,7 @@ export async function respondToGameGift(
           gameId: sanitizeId(gift.gameId),
           gameTitle: gift.gameTitle.slice(0, 100),
           coverImage: (gift.coverImage || '').slice(0, 500),
+          ...(gift.logoUrl ? { logoUrl: gift.logoUrl.slice(0, 500) } : {}),
           ownershipStatus: 'owned',
           installed: false,
           favorite: false,
@@ -2736,10 +2621,12 @@ export async function respondToGameGift(
           updatedAt: serverTimestamp(),
         });
       } else {
-        await updateDoc(libRef, {
+        const patch: Record<string, unknown> = {
           ownershipStatus: 'owned',
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (gift.logoUrl) patch.logoUrl = gift.logoUrl.slice(0, 500);
+        await updateDoc(libRef, patch);
       }
     }
   } catch (error) {

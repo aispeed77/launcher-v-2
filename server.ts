@@ -12,9 +12,15 @@ import dotenv from 'dotenv';
 import { applicationDefault, cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
+import type { DocumentData, Firestore, Transaction } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import type { AfricaNewsItem, LauncherMirror, LinkVerificationResult } from './shared/types.ts';
-import { MAX_UPLOAD_SIZE_BYTES } from './shared/types.ts';
+import {
+  DEVELOPER_COINS_PER_USD,
+  DEVELOPER_REVENUE_SHARE_PERCENT,
+  formatKsh,
+  MAX_UPLOAD_SIZE_BYTES,
+} from './shared/types.ts';
 
 dotenv.config();
 
@@ -196,6 +202,154 @@ function isLoopbackOAuthRedirectUri(value: string): boolean {
   }
 }
 
+const requestIdSchema = z.string().regex(/^[a-fA-F0-9]{32}$/);
+const gameIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+const purchaseSchema = z.object({
+  gameId: gameIdSchema,
+  requestId: requestIdSchema,
+  promoCode: z.string().trim().max(24).regex(/^[a-zA-Z0-9-]+$/).optional(),
+});
+const gameGiftSchema = z.object({
+  gameId: gameIdSchema,
+  requestId: requestIdSchema,
+  recipientUid: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  message: z.string().max(240).optional(),
+});
+const launcherPairApprovalSchema = z.object({
+  code: z.string().regex(/^[A-Z0-9]{12}$/),
+  firebaseRefreshToken: z.string().min(20).max(4096),
+});
+const launcherPairPollSchema = z.object({
+  deviceCode: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  includeRefreshToken: z.boolean().optional(),
+});
+
+class StoreRequestError extends Error {
+  constructor(readonly statusCode: number, message: string) {
+    super(message);
+    this.name = 'StoreRequestError';
+  }
+}
+
+interface WalletSaleInput {
+  orderId: string;
+  transactionId: string;
+  buyerUid: string;
+  sellerUid: string;
+  gameId: string;
+  gameTitle: string;
+  amountUsd: number;
+  receiptCode: string;
+  description: string;
+  discountCode?: string;
+  wallet: DocumentData;
+  developerWallet?: DocumentData;
+  createdAt: Timestamp;
+}
+
+function getServerFirestore(): Firestore {
+  return getAdminFirestore(
+    getAdminApp(),
+    getServerFirebaseConfig()?.databaseId || '(default)',
+  );
+}
+
+function writeWalletSale(transaction: Transaction, firestore: Firestore, sale: WalletSaleInput): number {
+  const amountUsd = Number(sale.amountUsd.toFixed(2));
+  const developerShareUsd = Number((amountUsd * DEVELOPER_REVENUE_SHARE_PERCENT / 100).toFixed(2));
+  const coinsEarned = Math.round(developerShareUsd * DEVELOPER_COINS_PER_USD);
+  const previousWallet = sale.wallet;
+  const previousDeveloperWallet = sale.developerWallet || {};
+
+  const order: DocumentData = {
+    userId: sale.buyerUid,
+    gameId: sale.gameId,
+    gameTitle: sale.gameTitle.slice(0, 100),
+    amountUsd,
+    currency: 'USD',
+    localAmount: amountUsd,
+    paymentMethod: 'wallet_balance',
+    paymentStatus: 'paid',
+    sellerUid: sale.sellerUid,
+    developerCoinsEarned: coinsEarned,
+    receiptCode: sale.receiptCode,
+    createdAt: sale.createdAt,
+    updatedAt: sale.createdAt,
+  };
+  if (sale.discountCode) order.discountCode = sale.discountCode;
+
+  transaction.set(firestore.collection('orders').doc(sale.orderId), order);
+  transaction.set(firestore.collection('walletTransactions').doc(sale.transactionId), {
+    txId: sale.transactionId,
+    userId: sale.buyerUid,
+    txType: 'purchase',
+    amountUsd: Number((-amountUsd).toFixed(2)),
+    points: 0,
+    description: sale.description.slice(0, 160),
+    refId: sale.orderId,
+    createdAt: sale.createdAt,
+  });
+  transaction.set(firestore.collection('wallets').doc(sale.buyerUid), {
+    userId: sale.buyerUid,
+    balanceUsd: Number((Number(previousWallet.balanceUsd || 0) - amountUsd).toFixed(2)),
+    pointsBalance: Number(previousWallet.pointsBalance || 0),
+    lifetimePointsEarned: Number(previousWallet.lifetimePointsEarned || 0),
+    currency: 'USD',
+    depositsEnabled: false,
+    lastTxId: sale.transactionId,
+    updatedAt: sale.createdAt,
+  }, { merge: true });
+  transaction.set(firestore.collection('developerCoinEvents').doc(sale.orderId), {
+    orderId: sale.orderId,
+    developerUid: sale.sellerUid,
+    buyerUid: sale.buyerUid,
+    gameId: sale.gameId,
+    gameTitle: sale.gameTitle.slice(0, 100),
+    amountUsd,
+    coinsEarned,
+    createdAt: sale.createdAt,
+  });
+  transaction.set(firestore.collection('developerWallets').doc(sale.sellerUid), {
+    developerUid: sale.sellerUid,
+    coinsBalance: Number(previousDeveloperWallet.coinsBalance || 0) + coinsEarned,
+    lifetimeCoinsEarned: Number(previousDeveloperWallet.lifetimeCoinsEarned || 0) + coinsEarned,
+    totalSalesCount: Number(previousDeveloperWallet.totalSalesCount || 0) + 1,
+    grossRevenueUsd: Number((Number(previousDeveloperWallet.grossRevenueUsd || 0) + amountUsd).toFixed(2)),
+    lastOrderId: sale.orderId,
+    updatedAt: sale.createdAt,
+  }, { merge: true });
+
+  return coinsEarned;
+}
+
+function effectiveStorePrice(game: DocumentData, promoDiscountPercent = 0): number {
+  const basePrice = Number(game.priceUsd);
+  const saleDiscountPercent = Number(game.discountPercent || 0);
+  if (
+    !Number.isFinite(basePrice) ||
+    basePrice < 0 ||
+    basePrice > 299.99 ||
+    !Number.isFinite(saleDiscountPercent) ||
+    saleDiscountPercent < 0 ||
+    saleDiscountPercent > 100 ||
+    !Number.isFinite(promoDiscountPercent) ||
+    promoDiscountPercent < 0 ||
+    promoDiscountPercent > 95
+  ) {
+    throw new StoreRequestError(409, 'This release has invalid pricing and cannot be purchased.');
+  }
+  return Number((basePrice * (1 - saleDiscountPercent / 100) * (1 - promoDiscountPercent / 100)).toFixed(2));
+}
+
+function respondToStoreError(res: Response, error: unknown, action: string): void {
+  if (error instanceof StoreRequestError) {
+    res.status(error.statusCode).json({ error: error.message });
+    return;
+  }
+  console.error(`${action} failed:`, error);
+  res.status(503).json({ error: `${action} could not be completed. Please try again.` });
+}
+
 // ---- Server-only Firebase config loader (never exposed to clients or launcher) ----
 interface ServerFirebaseConfig {
   apiKey: string;
@@ -365,14 +519,6 @@ async function upsertExaltPlayerProfile(
 }
 
 // ---- Launcher Google Sign-In Pairing & Opaque Sessions (zero Firebase keys in launcher) ----
-interface LauncherPairingEntry {
-  code: string;
-  createdAt: number;
-  expiresAt: number;
-  status: 'pending' | 'approved' | 'consumed';
-  sessionToken?: string;
-}
-
 interface LauncherSession {
   token: string;
   uid: string;
@@ -386,84 +532,104 @@ interface LauncherSession {
   profile?: ExaltPlayerProfile;
 }
 
-const launcherPairings = new Map<string, LauncherPairingEntry>();
-const launcherSessions = new Map<string, LauncherSession>();
 const downloadTickets = new Map<string, { gameId: string; uid: string; expiresAt: number; used: boolean }>();
-const LAUNCHER_AUTH_STORE_PATH = path.join(os.tmpdir(), 'exalt-launcher-auth-v1.json');
 
-function loadPersistedLauncherAuth() {
-  try {
-    if (!fs.existsSync(LAUNCHER_AUTH_STORE_PATH)) return;
-    const raw = fs.readFileSync(LAUNCHER_AUTH_STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as {
-      pairings?: Array<[string, LauncherPairingEntry]>;
-      sessions?: Array<[string, LauncherSession]>;
-    };
-    const now = Date.now();
-    if (Array.isArray(parsed.pairings)) {
-      for (const [k, v] of parsed.pairings) {
-        if (v && v.expiresAt > now && v.status !== 'consumed') {
-          launcherPairings.set(k, v);
-        }
-      }
-    }
-  } catch {
-    // Ignore unreadable cache
-  }
+interface EncryptedLauncherPayload {
+  version: 1;
+  iv: string;
+  authTag: string;
+  ciphertext: string;
 }
 
-function persistLauncherAuth() {
-  try {
-    const tmpPath = `${LAUNCHER_AUTH_STORE_PATH}.tmp`;
-    const data = JSON.stringify({
-      pairings: Array.from(launcherPairings.entries()),
-    });
-    fs.writeFileSync(tmpPath, data, 'utf8');
-    fs.renameSync(tmpPath, LAUNCHER_AUTH_STORE_PATH);
-  } catch {
-    // Non-fatal persistence failure
+function getLauncherPairingEncryptionKey(): Buffer {
+  const encodedKey = (process.env.EXALT_LAUNCHER_PAIRING_ENCRYPTION_KEY || '').trim();
+  const key = Buffer.from(encodedKey, 'base64');
+  if (key.length !== 32 || key.toString('base64') !== encodedKey) {
+    throw new Error('EXALT_LAUNCHER_PAIRING_ENCRYPTION_KEY must be a base64-encoded 32-byte key.');
   }
+  return key;
 }
 
-loadPersistedLauncherAuth();
-// Remove legacy on-disk launcher sessions, which included Firebase ID tokens.
-persistLauncherAuth();
+function encryptLauncherPayload(value: unknown): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getLauncherPairingEncryptionKey(), iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(value), 'utf8'),
+    cipher.final(),
+  ]);
+  const payload: EncryptedLauncherPayload = {
+    version: 1,
+    iv: iv.toString('base64'),
+    authTag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+  return JSON.stringify(payload);
+}
+
+function decryptLauncherPayload<T>(encodedPayload: string): T {
+  const parsed: unknown = JSON.parse(encodedPayload);
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    !('version' in parsed) ||
+    parsed.version !== 1 ||
+    !('iv' in parsed) ||
+    typeof parsed.iv !== 'string' ||
+    !('authTag' in parsed) ||
+    typeof parsed.authTag !== 'string' ||
+    !('ciphertext' in parsed) ||
+    typeof parsed.ciphertext !== 'string'
+  ) {
+    throw new Error('Stored launcher authentication data is malformed.');
+  }
+  const payload = parsed as EncryptedLauncherPayload;
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    getLauncherPairingEncryptionKey(),
+    Buffer.from(payload.iv, 'base64'),
+  );
+  decipher.setAuthTag(Buffer.from(payload.authTag, 'base64'));
+  const plaintext = Buffer.concat([
+    decipher.update(Buffer.from(payload.ciphertext, 'base64')),
+    decipher.final(),
+  ]).toString('utf8');
+  return JSON.parse(plaintext) as T;
+}
+
+function storedTimestampMillis(value: unknown): number {
+  if (value instanceof Timestamp) return value.toMillis();
+  return typeof value === 'number' ? value : 0;
+}
 
 function cleanupEphemeralMaps() {
   const now = Date.now();
-  let changed = false;
-  for (const [k, v] of launcherPairings.entries()) {
-    if (now > v.expiresAt || v.status === 'consumed') {
-      launcherPairings.delete(k);
-      changed = true;
-    }
-  }
-  for (const [k, v] of launcherSessions.entries()) {
-    if (now > v.expiresAt) {
-      launcherSessions.delete(k);
-      changed = true;
-    }
-  }
   for (const [k, v] of downloadTickets.entries()) {
     if (now > v.expiresAt || v.used) downloadTickets.delete(k);
   }
-  if (changed) persistLauncherAuth();
 }
 
-function getLauncherSession(req: Request): LauncherSession | null {
+async function getLauncherSession(req: Request): Promise<LauncherSession | null> {
   const authHeader = String(req.headers.authorization || '');
   const match = authHeader.match(/^Bearer\s+(gl_[a-zA-Z0-9_-]+)$/i);
   if (!match) return null;
-  const session = launcherSessions.get(match[1]);
-  if (!session || Date.now() > session.expiresAt) {
-    if (session) launcherSessions.delete(match[1]);
+  const sessionToken = match[1];
+  const sessionRef = getServerFirestore().collection('launcherSessions').doc(sessionToken);
+  const snapshot = await sessionRef.get();
+  const storedPayload = snapshot.data()?.encryptedSession;
+  if (!snapshot.exists || typeof storedPayload !== 'string') return null;
+  const session = decryptLauncherPayload<LauncherSession>(storedPayload);
+  if (session.token !== sessionToken) {
+    throw new Error('Stored launcher session token does not match its record.');
+  }
+  if (Date.now() > session.expiresAt) {
+    await sessionRef.delete();
     return null;
   }
   return session;
 }
 
 async function authenticateWebOrLauncher(req: Request): Promise<{ uid: string; emailVerified: boolean; idToken?: string; viaLauncher: boolean } | null> {
-  const launcherSession = getLauncherSession(req);
+  const launcherSession = await getLauncherSession(req);
   if (launcherSession) {
     return {
       uid: launcherSession.uid,
@@ -874,12 +1040,17 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     if (
       req.path.startsWith('/api/launcher/') ||
+      req.path.startsWith('/api/store/') ||
+      req.path.startsWith('/api/profiles/') ||
+      req.path.startsWith('/api/uploads/') ||
       req.path.startsWith('/api/news/') ||
+      req.path === '/api/verify-link' ||
+      req.path === '/api/hash-check' ||
       /^\/api\/games\/[^/]+\/(launcher-ticket|download)$/.test(req.path)
     ) {
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-File-Name');
       res.setHeader('Access-Control-Expose-Headers', 'X-EXALT-SHA256, Content-Disposition, Content-Length');
       if (req.path.startsWith('/api/launcher/auth/')) {
         res.setHeader('Cache-Control', 'no-store');
@@ -1064,66 +1235,160 @@ async function startServer() {
   });
 
   // ---- Launcher Google Sign-In Pairing (zero Firebase keys in launcher) ----
-  app.post('/api/launcher/auth/start', rateLimit(20, 60_000), (req, res) => {
+  app.post('/api/launcher/auth/start', rateLimit(20, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let code = '';
-    const bytes = crypto.randomBytes(8);
-    for (let i = 0; i < 8; i += 1) {
-      code += alphabet[bytes[i] % alphabet.length];
+    try {
+      getLauncherPairingEncryptionKey();
+      const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code = '';
+      const bytes = crypto.randomBytes(12);
+      for (let i = 0; i < 12; i += 1) {
+        code += alphabet[bytes[i] % alphabet.length];
+      }
+      const deviceCode = crypto.randomBytes(32).toString('base64url');
+      const now = Date.now();
+      const expiresAt = now + 15 * 60_000;
+      await getServerFirestore().collection('launcherPairings').doc(code).create({
+        deviceCodeHash: crypto.createHash('sha256').update(deviceCode).digest('hex'),
+        createdAt: now,
+        expiresAt: Timestamp.fromMillis(expiresAt),
+        status: 'pending',
+      });
+      const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`);
+      const verifyPath = `/?launcherCode=${code}&autoGoogle=1`;
+      res.json({
+        code,
+        deviceCode,
+        expiresAt: new Date(expiresAt).toISOString(),
+        verifyPath,
+        verifyUrl: `${proto}://${host}${verifyPath}`,
+      });
+    } catch (error) {
+      console.error('Could not start launcher pairing:', error);
+      res.status(503).json({ error: 'Device sign-in is temporarily unavailable.' });
     }
-    const now = Date.now();
-    const expiresAt = now + 15 * 60_000;
-    launcherPairings.set(code, { code, createdAt: now, expiresAt, status: 'pending' });
-    persistLauncherAuth();
-    const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`);
-    const verifyPath = `/?launcherCode=${code}&autoGoogle=1`;
-    res.json({
-      code,
-      expiresAt: new Date(expiresAt).toISOString(),
-      verifyPath,
-      verifyUrl: `${proto}://${host}${verifyPath}`,
-    });
   });
 
   app.post('/api/launcher/auth/approve', rateLimit(20, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
     try {
+      const parsedBody = launcherPairApprovalSchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        res.status(400).json({ error: 'Invalid device approval request.' });
+        return;
+      }
       const user = await verifyFirebaseIdToken(req);
       if (!user) {
         res.status(401).json({ error: 'Sign in with Google on the web app first.' });
         return;
       }
-      const rawCode = String(req.body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const entry = launcherPairings.get(rawCode);
-      if (!entry || Date.now() > entry.expiresAt) {
+      getLauncherPairingEncryptionKey();
+      const rawCode = parsedBody.data.code;
+      const firestore = getServerFirestore();
+      const pairingRef = firestore.collection('launcherPairings').doc(rawCode);
+      const pairingSnapshot = await pairingRef.get();
+      const pairing = pairingSnapshot.data();
+      if (!pairingSnapshot.exists || !pairing || Date.now() > storedTimestampMillis(pairing.expiresAt)) {
         res.status(404).json({ error: 'Pairing code expired or not found. Generate a new code in the launcher.' });
         return;
       }
-      if (entry.status !== 'pending') {
+      if (pairing.status !== 'pending') {
         res.status(409).json({ error: 'This pairing code has already been used.' });
         return;
       }
-      const profile = await upsertExaltPlayerProfile(user, true);
+
+      const firebaseConfig = getServerFirebaseConfig();
+      if (!firebaseConfig) {
+        res.status(503).json({ error: 'Device sign-in is not configured on EXALT.' });
+        return;
+      }
+      const refreshResponse = await fetch(
+        `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: parsedBody.data.firebaseRefreshToken,
+          }),
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!refreshResponse.ok) {
+        res.status(401).json({ error: 'Could not verify the approved Google account. Please sign in again.' });
+        return;
+      }
+      const refreshedTokens: unknown = await refreshResponse.json();
+      if (
+        !refreshedTokens ||
+        typeof refreshedTokens !== 'object' ||
+        !('user_id' in refreshedTokens) ||
+        refreshedTokens.user_id !== user.uid ||
+        !('id_token' in refreshedTokens) ||
+        typeof refreshedTokens.id_token !== 'string' ||
+        !('refresh_token' in refreshedTokens) ||
+        typeof refreshedTokens.refresh_token !== 'string'
+      ) {
+        res.status(401).json({ error: 'The approved session did not match the signed-in account.' });
+        return;
+      }
+      const refreshedUser = await verifyFirebaseIdToken(`Bearer ${refreshedTokens.id_token}`);
+      if (!refreshedUser || refreshedUser.uid !== user.uid || !refreshedUser.emailVerified) {
+        res.status(401).json({ error: 'The approved Google account could not be verified.' });
+        return;
+      }
+
+      const profile = await upsertExaltPlayerProfile(refreshedUser, true);
       const sessionToken = `gl_${crypto.randomBytes(24).toString('base64url')}`;
       const now = Date.now();
-      launcherSessions.set(sessionToken, {
+      const session: LauncherSession = {
         token: sessionToken,
-        uid: user.uid,
-        email: user.email,
-        displayName: user.displayName,
-        photoURL: user.photoURL,
-        emailVerified: user.emailVerified,
-        idToken: user.idToken,
+        uid: refreshedUser.uid,
+        email: refreshedUser.email,
+        displayName: refreshedUser.displayName,
+        photoURL: refreshedUser.photoURL,
+        emailVerified: refreshedUser.emailVerified,
+        idToken: refreshedUser.idToken,
         createdAt: now,
         expiresAt: now + 7 * 24 * 60 * 60_000,
         profile,
+      };
+      const sessionRef = firestore.collection('launcherSessions').doc(sessionToken);
+      const approvalState = await firestore.runTransaction(async (transaction) => {
+        const latestPairingSnapshot = await transaction.get(pairingRef);
+        const latestPairing = latestPairingSnapshot.data();
+        if (
+          !latestPairingSnapshot.exists ||
+          !latestPairing ||
+          Date.now() > storedTimestampMillis(latestPairing.expiresAt)
+        ) {
+          return 'expired';
+        }
+        if (latestPairing.status !== 'pending') return 'used';
+        transaction.create(sessionRef, {
+          encryptedSession: encryptLauncherPayload(session),
+          expiresAt: Timestamp.fromMillis(session.expiresAt),
+          createdAt: session.createdAt,
+        });
+        transaction.update(pairingRef, {
+          status: 'approved',
+          sessionToken,
+          encryptedSession: encryptLauncherPayload(session),
+          encryptedRefreshToken: encryptLauncherPayload(refreshedTokens.refresh_token),
+          approvedAt: now,
+        });
+        return 'approved';
       });
-      entry.status = 'approved';
-      entry.sessionToken = sessionToken;
-      persistLauncherAuth();
-      res.json({ approved: true, displayName: user.displayName, email: user.email });
+      if (approvalState === 'expired') {
+        res.status(404).json({ error: 'Pairing code expired. Generate a new code in the launcher.' });
+        return;
+      }
+      if (approvalState !== 'approved') {
+        res.status(409).json({ error: 'This pairing code has already been used.' });
+        return;
+      }
+      res.json({ approved: true, displayName: refreshedUser.displayName, email: refreshedUser.email });
     } catch (error) {
       console.error('Could not approve launcher sign-in:', error);
       res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
@@ -1199,6 +1464,429 @@ async function startServer() {
     res.json({ idToken: tokenPayload.id_token });
   });
 
+  app.post('/api/store/purchases', rateLimit(12, 60_000), async (req, res) => {
+    const parsedBody = purchaseSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid purchase request.' });
+      return;
+    }
+
+    const user = await verifyFirebaseIdToken(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in again before purchasing.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({ error: 'Please verify your email address before purchasing games.' });
+      return;
+    }
+
+    const { gameId, requestId } = parsedBody.data;
+    const promoCode = parsedBody.data.promoCode?.trim().toUpperCase();
+    const userKey = crypto.createHash('sha256').update(user.uid).digest('hex');
+    const orderId = `ord_${userKey}_${requestId.toLowerCase()}`;
+    const transactionId = `tx_${orderId}`;
+    const firestore = getServerFirestore();
+    const gameRef = firestore.collection('games').doc(gameId);
+    const buyerWalletRef = firestore.collection('wallets').doc(user.uid);
+    const sellerWalletRef = firestore.collection('developerWallets');
+    const libraryItemId = `${user.uid}_${gameId}`.slice(0, 128);
+    const libraryRef = firestore.collection('libraryItems').doc(libraryItemId);
+    const orderRef = firestore.collection('orders').doc(orderId);
+    const receiptCode = `EXLT-ORD-${requestId.slice(0, 16).toUpperCase()}`;
+
+    try {
+      const result = await firestore.runTransaction(async (transaction) => {
+        const existingOrder = await transaction.get(orderRef);
+        if (existingOrder.exists) {
+          const existing = existingOrder.data() || {};
+          if (existing.userId !== user.uid || existing.gameId !== gameId || existing.paymentMethod !== 'wallet_balance') {
+            throw new StoreRequestError(409, 'This purchase request could not be verified.');
+          }
+          return {
+            orderId,
+            amountUsd: Number(existing.amountUsd || 0),
+            coinsAwarded: Number(existing.developerCoinsEarned || 0),
+          };
+        }
+
+        const gameSnapshot = await transaction.get(gameRef);
+        if (!gameSnapshot.exists) {
+          throw new StoreRequestError(404, 'This release is no longer available.');
+        }
+        const game = gameSnapshot.data() || {};
+        if (game.approvalStatus !== 'approved') {
+          throw new StoreRequestError(409, 'This release is not available for purchase.');
+        }
+        const sellerUid = String(game.developerUid || '');
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(sellerUid)) {
+          throw new StoreRequestError(409, 'This release has invalid seller information.');
+        }
+
+        const walletSnapshot = await transaction.get(buyerWalletRef);
+        const sellerWalletSnapshot = await transaction.get(sellerWalletRef.doc(sellerUid));
+        const librarySnapshot = await transaction.get(libraryRef);
+        let promoDiscountPercent = 0;
+        let validPromoCode = '';
+        if (promoCode) {
+          const promotionSnapshot = await transaction.get(firestore.collection('promotions').doc(promoCode));
+          const promotion = promotionSnapshot.data();
+          const expiresAt = promotion?.expiresAt;
+          const expiryMillis = expiresAt && typeof expiresAt.toMillis === 'function'
+            ? expiresAt.toMillis()
+            : expiresAt instanceof Date
+              ? expiresAt.getTime()
+              : Number.NaN;
+          if (
+            !promotionSnapshot.exists ||
+            promotion?.active !== true ||
+            (Number.isFinite(expiryMillis) && expiryMillis < Date.now())
+          ) {
+            throw new StoreRequestError(400, 'Promo code is invalid, paused, or expired.');
+          }
+          promoDiscountPercent = Number(promotion.discountPercent || 0);
+          validPromoCode = promoCode;
+        }
+
+        const amountUsd = effectiveStorePrice(game, promoDiscountPercent);
+        if (amountUsd <= 0) {
+          throw new StoreRequestError(409, 'This release is free — use Claim free instead.');
+        }
+        if (librarySnapshot.exists && librarySnapshot.data()?.ownershipStatus === 'owned') {
+          throw new StoreRequestError(409, 'You already own this release in your library.');
+        }
+
+        const wallet = walletSnapshot.data() || {};
+        const currentBalance = Number(wallet.balanceUsd || 0);
+        if (!Number.isFinite(currentBalance) || currentBalance < 0) {
+          throw new StoreRequestError(409, 'Your wallet balance could not be verified.');
+        }
+        if (currentBalance < amountUsd) {
+          throw new StoreRequestError(402, `Insufficient wallet balance (${formatKsh(currentBalance)}). Redeem a EXALT voucher to add funds.`);
+        }
+
+        const sellerWalletData = sellerWalletSnapshot.data();
+        const gameTitle = String(game.title || 'Game').slice(0, 100);
+        const createdAt = Timestamp.now();
+        const coinsAwarded = writeWalletSale(transaction, firestore, {
+          orderId,
+          transactionId,
+          buyerUid: user.uid,
+          sellerUid,
+          gameId,
+          gameTitle,
+          amountUsd,
+          receiptCode,
+          description: `Purchased ${gameTitle.slice(0, 90)}${validPromoCode ? ` (${validPromoCode})` : ''}`,
+          discountCode: validPromoCode || undefined,
+          wallet,
+          developerWallet: sellerWalletData,
+          createdAt,
+        });
+
+        const libraryItem = {
+          userId: user.uid,
+          gameId,
+          gameTitle,
+          coverImage: String(game.coverImage || '').slice(0, 500),
+          ...(typeof game.logoUrl === 'string' && game.logoUrl ? { logoUrl: game.logoUrl.slice(0, 500) } : {}),
+          ownershipStatus: 'owned',
+          installed: false,
+          favorite: false,
+          playtimeMinutes: 0,
+          updatedAt: createdAt,
+        };
+        if (librarySnapshot.exists) {
+          transaction.set(libraryRef, { ownershipStatus: 'owned', updatedAt: createdAt }, { merge: true });
+        } else {
+          transaction.set(libraryRef, { ...libraryItem, createdAt });
+        }
+
+        return { orderId, amountUsd, coinsAwarded };
+      });
+
+      res.json(result);
+    } catch (error) {
+      respondToStoreError(res, error, 'Purchase');
+    }
+  });
+
+  app.post('/api/store/gifts', rateLimit(12, 60_000), async (req, res) => {
+    const parsedBody = gameGiftSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid game gift request.' });
+      return;
+    }
+
+    const user = await verifyFirebaseIdToken(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in again before sending a gift.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({ error: 'Please verify your email address before sending gifts.' });
+      return;
+    }
+    const { gameId, requestId, recipientUid } = parsedBody.data;
+    if (recipientUid === user.uid) {
+      res.status(400).json({ error: 'Pick another player to send this gift to.' });
+      return;
+    }
+
+    const cleanMessage = String(parsedBody.data.message || '').trim().slice(0, 240);
+    const userKey = crypto.createHash('sha256').update(user.uid).digest('hex');
+    const giftId = `gft_${userKey}_${requestId.toLowerCase()}`;
+    const orderId = `ord_${userKey}_${requestId.toLowerCase()}`;
+    const transactionId = `tx_${orderId}`;
+    const firestore = getServerFirestore();
+    const gameRef = firestore.collection('games').doc(gameId);
+    const recipientRef = firestore.collection('users').doc(recipientUid);
+    const giftRef = firestore.collection('gameGifts').doc(giftId);
+    const libraryItemId = `${recipientUid}_${gameId}`.slice(0, 128);
+    const libraryRef = firestore.collection('libraryItems').doc(libraryItemId);
+    const buyerWalletRef = firestore.collection('wallets').doc(user.uid);
+    const receiptCode = `EXLT-GFT-${requestId.slice(0, 16).toUpperCase()}`;
+
+    try {
+      const result = await firestore.runTransaction(async (transaction) => {
+        const existingGift = await transaction.get(giftRef);
+        if (existingGift.exists) {
+          const existing = existingGift.data() || {};
+          if (existing.fromUid !== user.uid || existing.toUid !== recipientUid || existing.gameId !== gameId) {
+            throw new StoreRequestError(409, 'This gift request could not be verified.');
+          }
+          return {
+            giftId,
+            amountUsd: Number(existing.amountUsd || 0),
+            paymentMethod: existing.paymentMethod === 'wallet_balance' ? 'wallet_balance' as const : 'free' as const,
+          };
+        }
+
+        const gameSnapshot = await transaction.get(gameRef);
+        const recipientSnapshot = await transaction.get(recipientRef);
+        const librarySnapshot = await transaction.get(libraryRef);
+        if (!gameSnapshot.exists || !recipientSnapshot.exists) {
+          throw new StoreRequestError(404, 'This game or recipient is no longer available.');
+        }
+        const game = gameSnapshot.data() || {};
+        if (game.approvalStatus !== 'approved') {
+          throw new StoreRequestError(409, 'This game is not available for gifting.');
+        }
+        if (librarySnapshot.exists && librarySnapshot.data()?.ownershipStatus === 'owned') {
+          throw new StoreRequestError(409, 'That player already owns this game.');
+        }
+
+        const amountUsd = effectiveStorePrice(game);
+        const paymentMethod = amountUsd > 0 ? 'wallet_balance' as const : 'free' as const;
+        const gameTitle = String(game.title || 'Game').slice(0, 100);
+        const fromName = user.displayName || 'Player';
+        const toName = String(recipientSnapshot.data()?.displayName || 'Player').slice(0, 60);
+        const createdAt = Timestamp.now();
+        const gift: DocumentData = {
+          fromUid: user.uid,
+          fromName: fromName.slice(0, 60),
+          toUid: recipientUid,
+          toName,
+          gameId,
+          gameTitle,
+          amountUsd,
+          paymentMethod,
+          status: 'pending',
+          createdAt,
+          updatedAt: createdAt,
+        };
+        if (game.coverImage) gift.coverImage = String(game.coverImage).slice(0, 500);
+        if (game.logoUrl) gift.logoUrl = String(game.logoUrl).slice(0, 500);
+        if (cleanMessage) gift.message = cleanMessage;
+
+        if (paymentMethod === 'wallet_balance') {
+          const sellerUid = String(game.developerUid || '');
+          if (!/^[a-zA-Z0-9_-]{1,128}$/.test(sellerUid)) {
+            throw new StoreRequestError(409, 'This game has invalid seller information.');
+          }
+          const walletSnapshot = await transaction.get(buyerWalletRef);
+          const sellerWalletSnapshot = await transaction.get(firestore.collection('developerWallets').doc(sellerUid));
+          const wallet = walletSnapshot.data() || {};
+          const currentBalance = Number(wallet.balanceUsd || 0);
+          if (!Number.isFinite(currentBalance) || currentBalance < 0) {
+            throw new StoreRequestError(409, 'Your wallet balance could not be verified.');
+          }
+          if (currentBalance < amountUsd) {
+            throw new StoreRequestError(402, `Insufficient wallet balance (${formatKsh(currentBalance)}). Redeem a voucher to top up.`);
+          }
+
+          gift.orderId = orderId;
+          writeWalletSale(transaction, firestore, {
+            orderId,
+            transactionId,
+            buyerUid: user.uid,
+            sellerUid,
+            gameId,
+            gameTitle,
+            amountUsd,
+            receiptCode,
+            description: `Gift: ${gameTitle.slice(0, 60)} for ${toName.slice(0, 30)}`,
+            wallet,
+            developerWallet: sellerWalletSnapshot.data(),
+            createdAt,
+          });
+        }
+
+        transaction.create(giftRef, gift);
+        return { giftId, amountUsd, paymentMethod };
+      });
+
+      res.json(result);
+    } catch (error) {
+      respondToStoreError(res, error, 'Game gift');
+    }
+  });
+
+  app.get('/api/profiles/:uid', rateLimit(60, 60_000), async (req, res) => {
+    const uid = String(req.params.uid || '');
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+      res.status(400).json({ error: 'Invalid player profile URL.' });
+      return;
+    }
+
+    let viewer: VerifiedAuthUser | null = null;
+    if (req.headers.authorization) {
+      viewer = await verifyFirebaseIdToken(req);
+      if (!viewer) {
+        res.status(401).json({ error: 'Your sign-in has expired. Please sign in again.' });
+        return;
+      }
+    }
+
+    try {
+      const firestore = getServerFirestore();
+      const profileSnapshot = await firestore.collection('users').doc(uid).get();
+      if (!profileSnapshot.exists) {
+        res.status(404).json({ error: 'Player profile not found.' });
+        return;
+      }
+      const profile = profileSnapshot.data() || {};
+      const isOwner = viewer?.uid === uid;
+      let friendStatus: 'none' | 'pending_sent' | 'pending_received' | 'accepted' = 'none';
+
+      if (viewer && !isOwner) {
+        const outgoingId = `fr_${viewer.uid.slice(0, 8)}_${uid.slice(0, 8)}`;
+        const incomingId = `fr_${uid.slice(0, 8)}_${viewer.uid.slice(0, 8)}`;
+        const [outgoing, incoming] = await Promise.all([
+          firestore.collection('friendRequests').doc(outgoingId).get(),
+          firestore.collection('friendRequests').doc(incomingId).get(),
+        ]);
+        if (outgoing.data()?.status === 'accepted' || incoming.data()?.status === 'accepted') {
+          friendStatus = 'accepted';
+        } else if (outgoing.data()?.status === 'pending') {
+          friendStatus = 'pending_sent';
+        } else if (incoming.data()?.status === 'pending') {
+          friendStatus = 'pending_received';
+        }
+      }
+
+      const visibility = profile.visibility === 'friends' || profile.visibility === 'private'
+        ? profile.visibility
+        : 'public';
+      if (!isOwner && (visibility === 'private' || (visibility === 'friends' && friendStatus !== 'accepted'))) {
+        res.status(404).json({ error: 'This player profile is not available.' });
+        return;
+      }
+
+      const showOwnedGames = profile.showOwnedGames !== false;
+      const showWishlist = profile.showWishlist !== false;
+      const showAchievements = profile.showAchievements !== false;
+      const showCurrentlyPlaying = profile.showCurrentlyPlaying !== false;
+      const showSocialLinks = profile.showSocialLinks !== false;
+      const librarySnapshot = showOwnedGames || showWishlist || showCurrentlyPlaying
+        ? await firestore.collection('libraryItems').where('userId', '==', uid).limit(120).get()
+        : null;
+      const libraryItems = librarySnapshot?.docs
+        .map((item) => {
+          const data = item.data();
+          return {
+            id: String(data.gameId || ''),
+            title: String(data.gameTitle || 'Game').slice(0, 100),
+            coverImage: typeof data.coverImage === 'string' ? data.coverImage.slice(0, 500) : undefined,
+            logoUrl: typeof data.logoUrl === 'string' ? data.logoUrl.slice(0, 500) : undefined,
+            ownershipStatus: data.ownershipStatus === 'owned' ? 'owned' : 'wishlist',
+          };
+        })
+        .filter((item) => item.id) || [];
+      const profileGames = (status: 'owned' | 'wishlist') => libraryItems
+        .filter((item) => item.ownershipStatus === status)
+        .sort((a, b) => a.title.localeCompare(b.title))
+        .slice(0, 12)
+        .map(({ id, title, coverImage, logoUrl }) => ({ id, title, coverImage, logoUrl }));
+      const ownedGames = showOwnedGames ? profileGames('owned') : [];
+      const wishlist = showWishlist ? profileGames('wishlist') : [];
+
+      const achievementSnapshot = showAchievements
+        ? await firestore.collection('userAchievements').where('userId', '==', uid).limit(100).get()
+        : null;
+      const achievements = achievementSnapshot?.docs
+        .map((achievement) => {
+          const data = achievement.data();
+          return {
+            id: String(data.achievementId || achievement.id),
+            title: String(data.title || 'Achievement').slice(0, 80),
+            pointsReward: Number(data.pointsReward || 0),
+          };
+        })
+        .sort((a, b) => b.pointsReward - a.pointsReward)
+        .slice(0, 24) || [];
+
+      const currentlyPlayingGameId = showCurrentlyPlaying && typeof profile.currentlyPlayingGameId === 'string'
+        ? profile.currentlyPlayingGameId
+        : '';
+      const currentlyPlaying = currentlyPlayingGameId
+        ? libraryItems.find((item) => item.id === currentlyPlayingGameId && item.ownershipStatus === 'owned')
+        : undefined;
+
+      const allowedSocialLinkKeys = ['website', 'discord', 'twitch', 'youtube'] as const;
+      const socialLinks: Record<string, string> = {};
+      const rawSocialLinks = profile.socialLinks;
+      if (showSocialLinks && rawSocialLinks && typeof rawSocialLinks === 'object' && !Array.isArray(rawSocialLinks)) {
+        for (const key of allowedSocialLinkKeys) {
+          const value = (rawSocialLinks as Record<string, unknown>)[key];
+          if (typeof value !== 'string' || value.length > 300) continue;
+          try {
+            if (new URL(value).protocol === 'https:') socialLinks[key] = value;
+          } catch {
+            // Ignore malformed legacy profile links.
+          }
+        }
+      }
+
+      res.json({
+        uid,
+        displayName: String(profile.displayName || 'EXALT Player').slice(0, 60),
+        handle: String(profile.handle || uid.slice(0, 8)).slice(0, 32),
+        avatarUrl: typeof profile.avatarUrl === 'string' ? profile.avatarUrl.slice(0, 500) : undefined,
+        bio: typeof profile.bio === 'string' ? profile.bio.slice(0, 400) : undefined,
+        region: String(profile.region || 'GLOBAL'),
+        visibility,
+        socialLinks,
+        currentlyPlayingGameId: currentlyPlaying?.id,
+        currentlyPlaying: currentlyPlaying
+          ? { id: currentlyPlaying.id, title: currentlyPlaying.title, coverImage: currentlyPlaying.coverImage, logoUrl: currentlyPlaying.logoUrl }
+          : undefined,
+        showOwnedGames,
+        showWishlist,
+        showAchievements,
+        showCurrentlyPlaying,
+        showSocialLinks,
+        ownedGames,
+        wishlist,
+        achievements,
+        friendStatus,
+      });
+    } catch (error) {
+      console.error('Could not load player profile:', error);
+      res.status(503).json({ error: 'Player profiles are temporarily unavailable.' });
+    }
+  });
+
   app.post('/api/launcher/auth/direct', rateLimit(20, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
     try {
@@ -1222,7 +1910,11 @@ async function startServer() {
         expiresAt: now + 7 * 24 * 60 * 60_000,
         profile,
       };
-      launcherSessions.set(sessionToken, session);
+      await getServerFirestore().collection('launcherSessions').doc(sessionToken).create({
+        encryptedSession: encryptLauncherPayload(session),
+        expiresAt: Timestamp.fromMillis(session.expiresAt),
+        createdAt: session.createdAt,
+      });
       res.json({ session: { ...session, idToken: undefined } });
     } catch (error) {
       console.error('Could not create launcher session:', error);
@@ -1230,33 +1922,38 @@ async function startServer() {
     }
   });
 
-  app.get('/api/launcher/auth/me', rateLimit(60, 60_000), (req, res) => {
+  app.get('/api/launcher/auth/me', rateLimit(60, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
-    const session = getLauncherSession(req);
-    if (!session) {
-      res.status(401).json({ error: 'Session expired. Please sign in with Google again.' });
-      return;
+    try {
+      const session = await getLauncherSession(req);
+      if (!session) {
+        res.status(401).json({ error: 'Session expired. Please sign in with Google again.' });
+        return;
+      }
+      res.json({
+        user: {
+          uid: session.uid,
+          displayName: session.displayName,
+          email: session.email,
+          photoURL: session.photoURL,
+          emailVerified: session.emailVerified,
+          profile: session.profile,
+        },
+      });
+    } catch (error) {
+      console.error('Could not load launcher session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
     }
-    res.json({
-      user: {
-        uid: session.uid,
-        displayName: session.displayName,
-        email: session.email,
-        photoURL: session.photoURL,
-        emailVerified: session.emailVerified,
-        profile: session.profile,
-      },
-    });
   });
 
   app.post('/api/launcher/auth/refresh', rateLimit(30, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
-    const session = getLauncherSession(req);
-    if (!session) {
-      res.status(401).json({ error: 'Session expired. Please sign in again.' });
-      return;
-    }
     try {
+      const session = await getLauncherSession(req);
+      if (!session) {
+        res.status(401).json({ error: 'Session expired. Please sign in again.' });
+        return;
+      }
       const user = await verifyFirebaseIdToken(`Bearer ${String(req.body?.idToken || '')}`);
       if (!user) {
         res.status(401).json({ error: 'Firebase session expired. Please sign in again.' });
@@ -1274,6 +1971,11 @@ async function startServer() {
       session.idToken = user.idToken;
       session.expiresAt = Date.now() + 7 * 24 * 60 * 60_000;
       session.profile = profile;
+      await getServerFirestore().collection('launcherSessions').doc(session.token).set({
+        encryptedSession: encryptLauncherPayload(session),
+        expiresAt: Timestamp.fromMillis(session.expiresAt),
+        updatedAt: Date.now(),
+      });
       res.json({ session: { ...session, idToken: undefined } });
     } catch (error) {
       console.error('Could not refresh launcher session:', error);
@@ -1281,52 +1983,90 @@ async function startServer() {
     }
   });
 
-  app.get('/api/launcher/auth/poll/:code', rateLimit(90, 60_000), (req, res) => {
+  app.post('/api/launcher/auth/poll', rateLimit(90, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
-    const code = String(req.params.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const entry = launcherPairings.get(code);
-    if (!entry || Date.now() > entry.expiresAt) {
-      res.json({ status: 'expired' });
+    const parsedBody = launcherPairPollSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid device polling request.' });
       return;
     }
-    if (entry.status === 'pending') {
-      res.json({ status: 'pending' });
-      return;
+    try {
+      const firestore = getServerFirestore();
+      const deviceCodeHash = crypto.createHash('sha256').update(parsedBody.data.deviceCode).digest('hex');
+      const query = await firestore.collection('launcherPairings')
+        .where('deviceCodeHash', '==', deviceCodeHash)
+        .limit(1)
+        .get();
+      if (query.empty) {
+        res.json({ status: 'expired' });
+        return;
+      }
+      const pairingRef = query.docs[0].ref;
+      const result = await firestore.runTransaction(async (transaction) => {
+        const snapshot = await transaction.get(pairingRef);
+        const pairing = snapshot.data();
+        if (!snapshot.exists || !pairing || Date.now() > storedTimestampMillis(pairing.expiresAt)) {
+          if (snapshot.exists) transaction.delete(pairingRef);
+          return { status: 'expired' as const };
+        }
+        if (pairing.status === 'pending') return { status: 'pending' as const };
+        if (pairing.status !== 'approved' || typeof pairing.encryptedSession !== 'string') {
+          transaction.delete(pairingRef);
+          return { status: 'expired' as const };
+        }
+        const session = decryptLauncherPayload<LauncherSession>(pairing.encryptedSession);
+        const firebaseRefreshToken = parsedBody.data.includeRefreshToken
+          ? decryptLauncherPayload<string>(String(pairing.encryptedRefreshToken || ''))
+          : undefined;
+        transaction.delete(pairingRef);
+        return { status: 'approved' as const, session, firebaseRefreshToken };
+      });
+      if (result.status !== 'approved') {
+        res.json({ status: result.status });
+        return;
+      }
+      res.json({
+        status: 'approved',
+        session: {
+          token: result.session.token,
+          uid: result.session.uid,
+          displayName: result.session.displayName,
+          email: result.session.email,
+          photoURL: result.session.photoURL,
+          emailVerified: result.session.emailVerified,
+          profile: result.session.profile,
+        },
+        ...(result.firebaseRefreshToken ? { firebaseRefreshToken: result.firebaseRefreshToken } : {}),
+      });
+    } catch (error) {
+      console.error('Could not poll launcher pairing:', error);
+      res.status(503).json({ error: 'Device sign-in is temporarily unavailable.' });
     }
-    const session = entry.sessionToken ? launcherSessions.get(entry.sessionToken) : null;
-    entry.status = 'consumed';
-    launcherPairings.delete(code);
-    persistLauncherAuth();
-    if (!session) {
-      res.json({ status: 'expired' });
-      return;
-    }
-    res.json({
-      status: 'approved',
-      session: {
-        token: session.token,
-        uid: session.uid,
-        displayName: session.displayName,
-        email: session.email,
-        photoURL: session.photoURL,
-        emailVerified: session.emailVerified,
-        profile: session.profile,
-      },
-    });
   });
 
-  app.post('/api/launcher/auth/logout', rateLimit(30, 60_000), (req, res) => {
+  app.post('/api/launcher/auth/logout', rateLimit(30, 60_000), async (req, res) => {
     const authHeader = String(req.headers.authorization || '');
     const match = authHeader.match(/^Bearer\s+(gl_[a-zA-Z0-9_-]+)$/i);
-    if (match) {
-      launcherSessions.delete(match[1]);
-      persistLauncherAuth();
+    try {
+      if (match) {
+        await getServerFirestore().collection('launcherSessions').doc(match[1]).delete();
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Could not revoke launcher session:', error);
+      res.status(503).json({ error: 'Could not revoke the launcher session.' });
     }
-    res.json({ ok: true });
   });
 
   app.get('/api/launcher/friends', rateLimit(40, 60_000), async (req, res) => {
-    const session = getLauncherSession(req);
+    let session: LauncherSession | null;
+    try {
+      session = await getLauncherSession(req);
+    } catch (error) {
+      console.error('Could not load launcher friends session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+      return;
+    }
     if (!session) {
       res.status(401).json({ error: 'Sign in with Google to view your friends.' });
       return;
@@ -1458,7 +2198,14 @@ async function startServer() {
   });
 
   app.get('/api/launcher/library', rateLimit(40, 60_000), async (req, res) => {
-    const session = getLauncherSession(req);
+    let session: LauncherSession | null;
+    try {
+      session = await getLauncherSession(req);
+    } catch (error) {
+      console.error('Could not load launcher library session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+      return;
+    }
     if (!session) {
       res.status(401).json({ error: 'Sign in with Google to load your personal library.' });
       return;
@@ -1523,7 +2270,14 @@ async function startServer() {
   });
 
   app.post('/api/launcher/library/sync', rateLimit(20, 60_000), async (req, res) => {
-    const session = getLauncherSession(req);
+    let session: LauncherSession | null;
+    try {
+      session = await getLauncherSession(req);
+    } catch (error) {
+      console.error('Could not load launcher sync session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+      return;
+    }
     if (!session) {
       res.status(401).json({ error: 'Sign in with Google before syncing.' });
       return;
@@ -1590,7 +2344,14 @@ async function startServer() {
   });
 
   app.get('/api/launcher/notifications', rateLimit(40, 60_000), async (req, res) => {
-    const session = getLauncherSession(req);
+    let session: LauncherSession | null;
+    try {
+      session = await getLauncherSession(req);
+    } catch (error) {
+      console.error('Could not load launcher notifications session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+      return;
+    }
     if (!session) {
       res.status(401).json({ error: 'Sign in required.' });
       return;
@@ -1654,7 +2415,14 @@ async function startServer() {
   });
 
   app.post('/api/launcher/notifications/:id/read', rateLimit(40, 60_000), async (req, res) => {
-    const session = getLauncherSession(req);
+    let session: LauncherSession | null;
+    try {
+      session = await getLauncherSession(req);
+    } catch (error) {
+      console.error('Could not load launcher notification session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+      return;
+    }
     if (!session) {
       res.status(401).json({ error: 'Sign in required.' });
       return;
@@ -2012,7 +2780,14 @@ async function startServer() {
   // ---- Launcher-Only Download Tickets & Gated File Delivery ----
   app.post('/api/games/:gameId/launcher-ticket', rateLimit(30, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
-    const auth = await authenticateWebOrLauncher(req);
+    let auth: Awaited<ReturnType<typeof authenticateWebOrLauncher>>;
+    try {
+      auth = await authenticateWebOrLauncher(req);
+    } catch (error) {
+      console.error('Could not authenticate launcher download request:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+      return;
+    }
     if (!auth) {
       res.status(401).json({ error: 'Sign in with Google to launch or download games.' });
       return;

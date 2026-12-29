@@ -1,3 +1,5 @@
+import { exaltApiUrl } from './api.ts';
+
 export function isSafeHttpUrl(raw?: string): boolean {
   if (!raw) return false;
   const trimmed = raw.trim();
@@ -18,7 +20,8 @@ export function normalizeMediaUrl(raw?: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return isSafeHttpUrl(trimmed) ? trimmed : '';
+    if (!isSafeHttpUrl(trimmed)) return '';
+    return trimmed.startsWith('/api/uploads/media/') ? exaltApiUrl(trimmed) : trimmed;
   }
   if (!isSafeHttpUrl(trimmed)) return '';
   try {

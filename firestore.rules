@@ -58,14 +58,34 @@ service cloud.firestore {
     }
 
     // Validation Blueprints
+    function isValidSocialLinks(links) {
+      return links is map
+        && links.keys().hasOnly(['website', 'discord', 'twitch', 'youtube'])
+        && (!('website' in links) || (links.website is string && links.website.size() <= 300 && links.website.matches('^https://.+')))
+        && (!('discord' in links) || (links.discord is string && links.discord.size() <= 300 && links.discord.matches('^https://.+')))
+        && (!('twitch' in links) || (links.twitch is string && links.twitch.size() <= 300 && links.twitch.matches('^https://.+')))
+        && (!('youtube' in links) || (links.youtube is string && links.youtube.size() <= 300 && links.youtube.matches('^https://.+')));
+    }
+
     function isValidUserProfile(d) {
       return d.keys().hasAll(['uid', 'displayName', 'handle', 'region', 'visibility', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['uid', 'displayName', 'handle', 'avatarUrl', 'bio', 'region', 'visibility', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'uid', 'displayName', 'handle', 'avatarUrl', 'bio', 'region', 'visibility',
+          'socialLinks', 'currentlyPlayingGameId', 'showOwnedGames', 'showWishlist',
+          'showAchievements', 'showCurrentlyPlaying', 'showSocialLinks', 'createdAt', 'updatedAt'
+        ])
         && d.uid is string && d.uid == request.auth.uid && isValidId(d.uid)
         && d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 60
         && d.handle is string && d.handle.size() >= 2 && d.handle.size() <= 32 && d.handle.matches('^[a-zA-Z0-9_\\-]+$')
         && (!('avatarUrl' in d) || (d.avatarUrl is string && d.avatarUrl.size() <= 500))
         && (!('bio' in d) || (d.bio is string && d.bio.size() <= 400))
+        && (!('socialLinks' in d) || isValidSocialLinks(d.socialLinks))
+        && (!('currentlyPlayingGameId' in d) || (d.currentlyPlayingGameId is string && (d.currentlyPlayingGameId.size() == 0 || isValidId(d.currentlyPlayingGameId))))
+        && (!('showOwnedGames' in d) || d.showOwnedGames is bool)
+        && (!('showWishlist' in d) || d.showWishlist is bool)
+        && (!('showAchievements' in d) || d.showAchievements is bool)
+        && (!('showCurrentlyPlaying' in d) || d.showCurrentlyPlaying is bool)
+        && (!('showSocialLinks' in d) || d.showSocialLinks is bool)
         && d.region in ['GLOBAL', 'KE', 'NG', 'ZA', 'GH', 'EU']
         && d.visibility in ['public', 'friends', 'private']
         && d.createdAt is timestamp
@@ -492,7 +512,7 @@ service cloud.firestore {
 
     function isValidGameGift(d) {
       return d.keys().hasAll(['fromUid', 'fromName', 'toUid', 'toName', 'gameId', 'gameTitle', 'amountUsd', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['fromUid', 'fromName', 'toUid', 'toName', 'gameId', 'gameTitle', 'coverImage', 'message', 'amountUsd', 'paymentMethod', 'orderId', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['fromUid', 'fromName', 'toUid', 'toName', 'gameId', 'gameTitle', 'coverImage', 'logoUrl', 'message', 'amountUsd', 'paymentMethod', 'orderId', 'status', 'createdAt', 'updatedAt'])
         && d.fromUid is string && isValidId(d.fromUid)
         && d.fromName is string && d.fromName.size() >= 1 && d.fromName.size() <= 60
         && d.toUid is string && isValidId(d.toUid)
@@ -500,6 +520,7 @@ service cloud.firestore {
         && d.gameId is string && isValidId(d.gameId)
         && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
         && (!('coverImage' in d) || (d.coverImage is string && d.coverImage.size() <= 500))
+        && (!('logoUrl' in d) || (d.logoUrl is string && d.logoUrl.size() <= 500))
         && (!('message' in d) || (d.message is string && d.message.size() <= 240))
         && d.amountUsd is number && d.amountUsd >= 0 && d.amountUsd <= 299.99
         && d.paymentMethod in ['free', 'wallet_balance']
@@ -529,7 +550,11 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'avatarUrl', 'bio', 'region', 'visibility', 'updatedAt']))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'handle', 'avatarUrl', 'bio', 'region', 'visibility',
+            'socialLinks', 'currentlyPlayingGameId', 'showOwnedGames', 'showWishlist',
+            'showAchievements', 'showCurrentlyPlaying', 'showSocialLinks', 'updatedAt'
+          ]))
         || isAdmin()
       );
       allow delete: if isAdmin() && isValidId(userId);

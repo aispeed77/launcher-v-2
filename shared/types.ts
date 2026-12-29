@@ -14,6 +14,7 @@ export type GameGenre =
 
 export type DistributionType = 'free' | 'paid' | 'demo' | 'early_access' | 'free_weekend';
 export const DEVELOPER_COINS_PER_USD = 100;
+export const DEVELOPER_REVENUE_SHARE_PERCENT = 80;
 export const KSH_PER_USD = 129;
 
 export function usdToKsh(usd: number): number {
@@ -250,6 +251,60 @@ export interface PublicPlayerSummary {
   bio?: string;
 }
 
+export type PlayerProfileVisibility = 'public' | 'friends' | 'private';
+
+export interface PlayerSocialLinks {
+  website?: string;
+  discord?: string;
+  twitch?: string;
+  youtube?: string;
+}
+
+export interface PlayerProfileGame {
+  id: string;
+  title: string;
+  coverImage?: string;
+  logoUrl?: string;
+}
+
+export interface PlayerProfileAchievement {
+  id: string;
+  title: string;
+  pointsReward: number;
+}
+
+export interface PlayerProfileRecord extends PublicPlayerSummary {
+  visibility: PlayerProfileVisibility;
+  socialLinks: PlayerSocialLinks;
+  currentlyPlayingGameId?: string;
+  currentlyPlaying?: PlayerProfileGame;
+  showOwnedGames: boolean;
+  showWishlist: boolean;
+  showAchievements: boolean;
+  showCurrentlyPlaying: boolean;
+  showSocialLinks: boolean;
+  ownedGames: PlayerProfileGame[];
+  wishlist: PlayerProfileGame[];
+  achievements: PlayerProfileAchievement[];
+  friendStatus: 'none' | 'pending_sent' | 'pending_received' | 'accepted';
+}
+
+export interface PlayerProfileUpdate {
+  displayName: string;
+  handle: string;
+  avatarUrl: string;
+  bio: string;
+  region: RegionCode;
+  visibility: PlayerProfileVisibility;
+  socialLinks: PlayerSocialLinks;
+  currentlyPlayingGameId: string;
+  showOwnedGames: boolean;
+  showWishlist: boolean;
+  showAchievements: boolean;
+  showCurrentlyPlaying: boolean;
+  showSocialLinks: boolean;
+}
+
 export type GameInviteStatus = 'pending' | 'accepted' | 'declined';
 
 export interface GameInviteRecord {
@@ -352,6 +407,7 @@ export interface GameGiftRecord {
   gameId: string;
   gameTitle: string;
   coverImage?: string;
+  logoUrl?: string;
   message?: string;
   amountUsd: number;
   paymentMethod: 'free' | 'wallet_balance';

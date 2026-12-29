@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { formatKsh } from '../../shared/types.ts';
+import { exaltApiUrl } from '../lib/api.ts';
 import type {
   AfricaNewsItem,
   AnnouncementRecord,
@@ -63,6 +64,7 @@ interface CommunityViewProps {
   onToggleWishlist?: (game: GameRecord) => void;
   onLibraryChanged?: () => Promise<void>;
   onNotify?: (msg: string) => void;
+  onOpenProfile?: (uid: string) => void;
 }
 
 export function CommunityView({
@@ -75,6 +77,7 @@ export function CommunityView({
   onToggleWishlist,
   onLibraryChanged,
   onNotify,
+  onOpenProfile,
 }: CommunityViewProps) {
   const [activeTab, setActiveTab] = useState<CommunityTab>('feed');
   const [selectedGameId, setSelectedGameId] = useState(games[0]?.id || 'exalt');
@@ -110,7 +113,7 @@ export function CommunityView({
   async function loadAfricaNews(refresh = false) {
     setNewsLoading(true);
     try {
-      const resp = await fetch(`/api/news/africa${refresh ? '?refresh=1' : ''}`);
+      const resp = await fetch(exaltApiUrl(`/api/news/africa${refresh ? '?refresh=1' : ''}`));
       const data = (await resp.json()) as { items?: AfricaNewsItem[] };
       setAfricaNews(Array.isArray(data.items) ? data.items : []);
     } catch {
@@ -736,6 +739,13 @@ export function CommunityView({
                           </p>
                         </div>
                         <div className="flex shrink-0 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenProfile?.(p.uid)}
+                            className="rounded border border-white/15 px-2 py-1 text-[10px] font-medium text-[#F1F3F5] hover:bg-white/10"
+                          >
+                            Profile
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handleAddFriend(p)}

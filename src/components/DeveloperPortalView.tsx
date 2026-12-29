@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, AlertTriangle, Link2, Upload, ShieldCheck, Coins, Clock, RefreshCw, Bell, Cpu, FileUp, Image as ImageIcon, Film } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import { DEVELOPER_COINS_PER_USD, KSH_PER_USD, MAX_UPLOAD_SIZE_MB, formatKsh, kshToUsd } from '../../shared/types.ts';
+import {
+  DEVELOPER_COINS_PER_USD,
+  DEVELOPER_REVENUE_SHARE_PERCENT,
+  KSH_PER_USD,
+  MAX_UPLOAD_SIZE_MB,
+  formatKsh,
+  kshToUsd,
+} from '../../shared/types.ts';
 import type {
   DeveloperCoinEventRecord,
   DeveloperStudioRecord,
@@ -23,6 +30,7 @@ import {
   submitGameListing,
   unlockAchievement,
 } from '../lib/store.ts';
+import { exaltApiUrl } from '../lib/api.ts';
 import { formatShortDate, getVideoEmbedUrl, isSafeHttpUrl, normalizeMediaUrl } from '../lib/media.ts';
 
 interface DeveloperPortalViewProps {
@@ -143,7 +151,7 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
     if (!downloadUrl.trim()) return;
     setVerifying(true);
     try {
-      const resp = await fetch('/api/verify-link', {
+      const resp = await fetch(exaltApiUrl('/api/verify-link'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: downloadUrl.trim() }),
@@ -198,7 +206,7 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
         downloadPath: string;
       }>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/uploads/package');
+        xhr.open('POST', exaltApiUrl('/api/uploads/package'));
         xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
         xhr.setRequestHeader('X-File-Name', file.name);
         xhr.upload.onprogress = (ev) => {
@@ -257,7 +265,7 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
     setUploadingMedia(target);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch(isTrailer ? '/api/uploads/trailer' : '/api/uploads/image', {
+      const resp = await fetch(exaltApiUrl(isTrailer ? '/api/uploads/trailer' : '/api/uploads/image'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${idToken}`,
@@ -453,7 +461,9 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
 
   const isApprovedDeveloper = isAdmin || studio?.status === 'approved';
   const estNetKsh = Math.max(0, Number(priceKsh) || 0) * (1 - Math.max(0, Math.min(95, Number(discountPercent) || 0)) / 100);
-  const estCoinsPerSale = Math.round(kshToUsd(estNetKsh) * DEVELOPER_COINS_PER_USD);
+  const estCoinsPerSale = Math.round(
+    kshToUsd(estNetKsh) * DEVELOPER_COINS_PER_USD * DEVELOPER_REVENUE_SHARE_PERCENT / 100
+  );
 
   return (
     <div className="space-y-10 pb-20">
@@ -463,10 +473,20 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
           <h1 className="font-display mt-1 text-4xl font-bold tracking-tight text-[#F1F3F5]">Developer Portal</h1>
           <p className="mt-1 text-sm text-[#98A2B3]">
             {isApprovedDeveloper
-              ? `Publish free or paid PC games & .exe apps in KSh. Every KSh ${KSH_PER_USD} purchased via user Wallet earns ${DEVELOPER_COINS_PER_USD} Developer Coins.`
+              ? `Publish free or paid PC games & .exe apps. Earn ${DEVELOPER_REVENUE_SHARE_PERCENT}% of net wallet-sale receipts as Developer Coins.`
               : 'Apply by registering your studio. Once approved by an admin, you can publish free or paid games & .exe apps.'}
           </p>
         </div>
+
+        <section className="rounded-xl border border-[#B8FF2C]/20 bg-[#B8FF2C]/[0.04] p-5">
+          <h2 className="text-sm font-semibold text-[#F1F3F5]">Developer earnings</h2>
+          <p className="mt-2 text-xs leading-relaxed text-[#98A2B3]">
+            Developers receive {DEVELOPER_REVENUE_SHARE_PERCENT}% of net receipts from completed paid wallet sales,
+            after discounts and applicable refunds, taxes, and payment-processing charges. Earnings are credited
+            immediately to the Developer Coins balance. Developer Coins are platform wallet credits and are not
+            redeemable for cash.
+          </p>
+        </section>
         <div className="flex flex-wrap items-center gap-3 text-xs text-[#98A2B3]">
           {studio && (
             <span>
@@ -587,7 +607,9 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
           <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#F1F3F5]">
             {devWallet.coinsBalance.toLocaleString()}
           </p>
-          <p className="mt-0.5 text-[11px] text-[#667085]">{DEVELOPER_COINS_PER_USD} coins = KSh {KSH_PER_USD} sale</p>
+          <p className="mt-0.5 text-[11px] text-[#667085]">
+            {DEVELOPER_COINS_PER_USD} coins = KSh {KSH_PER_USD} sale value · {DEVELOPER_REVENUE_SHARE_PERCENT}% share
+          </p>
         </div>
         <div className="rounded-xl border border-white/[0.08] bg-[#111419] p-4">
           <p className="text-xs text-[#98A2B3]">Lifetime coins earned</p>
@@ -718,7 +740,7 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
             />
             {distributionType === 'paid' && Number(priceKsh) > 0 && (
               <span className="block text-[10px] text-[#667085] tabular-nums">
-                Earns ~{estCoinsPerSale.toLocaleString()} coins / sale
+                Est. {DEVELOPER_REVENUE_SHARE_PERCENT}% share: ~{estCoinsPerSale.toLocaleString()} coins / sale
               </span>
             )}
           </label>

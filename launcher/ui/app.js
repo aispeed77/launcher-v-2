@@ -1348,16 +1348,24 @@ function closeAuthModal() {
 }
 
 async function applySignedInSession(session, showWelcome = true) {
+  const firebaseRefreshToken = typeof session.firebaseRefreshToken === 'string'
+    ? session.firebaseRefreshToken
+    : '';
+  if (tauriCore && firebaseRefreshToken) {
+    await tauriCore.invoke('store_firebase_refresh_token', { refreshToken: firebaseRefreshToken });
+  }
+  const safeSession = { ...session };
+  delete safeSession.firebaseRefreshToken;
   const previousToken = state.session?.token;
-  if (previousToken && previousToken !== session.token) {
+  if (previousToken && previousToken !== safeSession.token) {
     await fetch(`${apiBase()}/api/launcher/auth/logout`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${previousToken}` },
     }).catch(() => {});
   }
-  state.session = session;
+  state.session = safeSession;
   saveSession();
-  state.library = loadUserLibrary(session.uid);
+  state.library = loadUserLibrary(safeSession.uid);
   selectedId = state.library[0]?.id || null;
   updateAccountUI();
   closeAuthModal();
@@ -1365,7 +1373,7 @@ async function applySignedInSession(session, showWelcome = true) {
   if (activeTab === 'profile') renderProfile();
   if (activeTab === 'friends') renderFriends();
   await Promise.all([pullAccountLibraryFromServer(), loadNotifications(), loadFriendsFromServer()]);
-  if (showWelcome) toast(`Welcome, ${session.displayName}!`);
+  if (showWelcome) toast(`Welcome, ${safeSession.displayName}!`);
 }
 
 function base64Url(bytes) {
@@ -1387,33 +1395,14 @@ async function createLauncherSession(firebaseSession) {
   return result.data.session;
 }
 
-async function startGoogleOAuth() {
-  if (!tauriCore) {
-    await startGooglePairing();
-    return;
-  }
+async function startDevicePairing() {
   const button = document.getElementById('btn-start-google-pair');
   const msg = document.getElementById('auth-msg');
   button.disabled = true;
-  msg.textContent = 'Opening Google securely in your browser...';
   try {
-    const stateBytes = crypto.getRandomValues(new Uint8Array(32));
-    const verifierBytes = crypto.getRandomValues(new Uint8Array(32));
-    const oauthState = base64Url(stateBytes);
-    const codeVerifier = base64Url(verifierBytes);
-    const nativeSession = await tauriCore.invoke('google_oauth_login', {
-      state: oauthState,
-      codeVerifier,
-      serverUrl: apiBase(),
-    });
-    msg.textContent = 'Signing you in to EXALT...';
-    const session = await createLauncherSession(nativeSession);
-    if (session) await applySignedInSession(session);
+    await startGooglePairing();
   } catch (error) {
-    const message = String(error || 'Google sign-in could not be completed.');
-    msg.textContent = message.includes('cancelled')
-      ? 'Sign-in was cancelled. You can try again whenever you are ready.'
-      : message;
+    msg.textContent = String(error || 'Could not start device sign-in. Please try again.');
   } finally {
     button.disabled = false;
   }
@@ -1429,11 +1418,12 @@ async function startGooglePairing() {
   }
 
   const res = await fetchLauncherJson('/api/launcher/auth/start', { method: 'POST' });
-  if (!res.ok || !res.data?.code) {
+  if (!res.ok || !res.data?.code || !res.data?.deviceCode) {
     msg.textContent = res.error || 'Could not reach EXALT sign-in server. Please try again.';
     return;
   }
   const data = res.data;
+  const deviceCode = data.deviceCode;
   currentVerifyUrl = `${apiBase()}${data.verifyPath || `/?launcherCode=${data.code}&autoGoogle=1`}`;
   document.getElementById('pair-start-box').classList.add('hidden');
   document.getElementById('pair-code-box').classList.remove('hidden');
@@ -1448,16 +1438,37 @@ async function startGooglePairing() {
 
   if (pairPollTimer) clearInterval(pairPollTimer);
   pairPollTimer = setInterval(async () => {
-    const pr = await fetchLauncherJson(`/api/launcher/auth/poll/${encodeURIComponent(data.code)}`);
+    const pr = await fetchLauncherJson('/api/launcher/auth/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceCode, includeRefreshToken: Boolean(tauriCore) }),
+    });
     if (!pr.ok || !pr.data) return;
     if (pr.data.status === 'approved' && pr.data.session?.token) {
       clearInterval(pairPollTimer);
       pairPollTimer = null;
-      await applySignedInSession(pr.data.session);
+      if (tauriCore && typeof pr.data.firebaseRefreshToken !== 'string') {
+        msg.textContent = 'Device approval expired before the secure credential arrived. Start a new sign-in.';
+        document.getElementById('pair-code-box').classList.add('hidden');
+        document.getElementById('pair-start-box').classList.remove('hidden');
+        return;
+      }
+      try {
+        await applySignedInSession({
+          ...pr.data.session,
+          ...(typeof pr.data.firebaseRefreshToken === 'string'
+            ? { firebaseRefreshToken: pr.data.firebaseRefreshToken }
+            : {}),
+        });
+      } catch (error) {
+        msg.textContent = `Could not securely save the device session: ${error}`;
+        document.getElementById('pair-code-box').classList.add('hidden');
+        document.getElementById('pair-start-box').classList.remove('hidden');
+      }
     } else if (pr.data.status === 'expired') {
       clearInterval(pairPollTimer);
       pairPollTimer = null;
-      msg.textContent = 'Code expired. Click Continue with Google to start again.';
+      msg.textContent = 'Code expired. Click Continue in your browser to start again.';
       document.getElementById('pair-code-box').classList.add('hidden');
       document.getElementById('pair-start-box').classList.remove('hidden');
     }
@@ -1711,7 +1722,7 @@ document.getElementById('btn-save-props').addEventListener('click', () => {
 document.getElementById('btn-open-auth').addEventListener('click', openAuthModal);
 document.getElementById('btn-close-auth').addEventListener('click', closeAuthModal);
 document.getElementById('btn-cancel-auth').addEventListener('click', closeAuthModal);
-document.getElementById('btn-start-google-pair').addEventListener('click', () => void startGoogleOAuth());
+document.getElementById('btn-start-google-pair').addEventListener('click', () => void startDevicePairing());
 document.getElementById('btn-open-pair-url').addEventListener('click', () => void openExternalUrl(currentVerifyUrl));
 document.getElementById('btn-copy-pair-url').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(currentVerifyUrl); toast('Sign-in link copied.'); } catch { toast('Select and copy the link above.'); }

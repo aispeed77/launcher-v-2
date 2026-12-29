@@ -70,6 +70,7 @@ import {
   updateGamePricing,
   updateReportStatus,
 } from '../lib/store.ts';
+import { exaltApiUrl } from '../lib/api.ts';
 import { formatShortDate, getVideoEmbedUrl, isSafeHttpUrl, normalizeMediaUrl } from '../lib/media.ts';
 import { downloadVoucherCardPng, VOUCHER_THEMES, VoucherCard } from './VoucherCard.tsx';
 
@@ -403,7 +404,7 @@ export function AdminDashboardView({ user, onCatalogChanged }: AdminDashboardVie
         downloadPath: string;
       }>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/uploads/package');
+        xhr.open('POST', exaltApiUrl('/api/uploads/package'));
         xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
         xhr.setRequestHeader('X-File-Name', file.name);
         xhr.upload.onprogress = (ev) => {
@@ -458,7 +459,7 @@ export function AdminDashboardView({ user, onCatalogChanged }: AdminDashboardVie
     setUpMediaBusy(target);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch(isVideo ? '/api/uploads/trailer' : '/api/uploads/image', {
+      const resp = await fetch(exaltApiUrl(isVideo ? '/api/uploads/trailer' : '/api/uploads/image'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${idToken}`,
