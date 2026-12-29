@@ -3,7 +3,7 @@ EXALT Standalone Lightweight FastAPI Reference Backend
 Designed for a 1 vCPU / 2 GB RAM Ubuntu VPS:
 - Never buffers or proxies large game builds through the API process.
 - Uses SSRF-safe HEAD verification for external developer links.
-- Generates presigned S3/R2 multipart upload URLs when configured.
+- Generates presigned Cloudflare R2 upload URLs when configured.
 """
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ import hashlib
 import html
 import ipaddress
 import logging
-import re
 import os
+import re
+import secrets
 import socket
 import time
 import xml.etree.ElementTree as ET
@@ -21,8 +22,11 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
+import boto3
 import httpx
-from fastapi import FastAPI, HTTPException
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="EXALT API", version="1.0.0")
@@ -64,6 +68,8 @@ NEWS_FEEDS = (
     },
 )
 NEWS_CACHE_TTL_SECONDS = 30 * 60
+MAX_R2_PACKAGE_BYTES = 4 * 1024 * 1024 * 1024
+R2_PACKAGE_EXTENSIONS = (".exe", ".zip", ".msi", ".7z", ".tgz", ".gz")
 news_cache: dict[str, object] = {}
 NEWS_EDITORIAL = [
     {
@@ -122,6 +128,12 @@ def assert_public_ip(url: str) -> str:
 
 class VerifyLinkRequest(BaseModel):
     url: str = Field(min_length=8, max_length=600)
+
+
+class R2UploadPolicyRequest(BaseModel):
+    gameSlug: str = Field(min_length=1, max_length=80)
+    fileName: str = Field(min_length=1, max_length=96)
+    fileSizeBytes: int = Field(gt=0)
 
 
 def _local_xml_name(tag: str) -> str:
@@ -285,7 +297,10 @@ async def africa_gaming_news(refresh: bool = False):
 async def health():
     return {
         "status": "ok",
-        "storage_configured": bool(os.getenv("S3_ENDPOINT_URL") and os.getenv("S3_BUCKET_NAME")),
+        "storage_configured": all(
+            os.getenv(name)
+            for name in ("R2_ACCOUNT_ID", "R2_BUCKET_NAME", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
+        ),
         "mode": "free-games-production",
     }
 
@@ -307,4 +322,83 @@ async def verify_link(body: VerifyLinkRequest):
         "content_type": ctype,
         "classification": "webpage" if is_html else "direct_package" if is_direct else "unreachable",
         "is_direct_package": is_direct,
+    }
+
+
+@app.post("/api/r2/upload-policy")
+async def create_r2_upload_policy(
+    body: R2UploadPolicyRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Firebase ID token.")
+
+    api_key = os.getenv("FIREBASE_WEB_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Firebase token verification is not configured.")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        verify_response = await client.post(
+            f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={api_key}",
+            json={"idToken": authorization.removeprefix("Bearer ").strip()},
+        )
+    if verify_response.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid or expired Firebase session.")
+
+    users = verify_response.json().get("users", [])
+    user = users[0] if users else {}
+    uid = str(user.get("localId", ""))
+    if not uid:
+        raise HTTPException(status_code=401, detail="Unable to verify Firebase user.")
+    if user.get("emailVerified") is not True:
+        raise HTTPException(status_code=403, detail="Verify your email address before uploading builds.")
+
+    slug = re.sub(r"[^a-z0-9-]", "", body.gameSlug.lower())[:80]
+    file_name = re.sub(r"[^a-zA-Z0-9._-]", "_", body.fileName)[:96]
+    if (
+        not slug
+        or not file_name
+        or ".." in file_name
+        or not any(file_name.lower().endswith(extension) for extension in R2_PACKAGE_EXTENSIONS)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid game slug or unsupported build file extension.")
+    if body.fileSizeBytes > MAX_R2_PACKAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Maximum upload size is 4 GB.")
+
+    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
+    bucket = os.getenv("R2_BUCKET_NAME", "exalt-builds").strip()
+    access_key_id = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_access_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    if not all((account_id, bucket, access_key_id, secret_access_key)):
+        raise HTTPException(status_code=503, detail="Cloudflare R2 upload credentials are not configured.")
+
+    upload_id = f"pkg_{secrets.token_hex(16)}"
+    object_key = f"builds/{uid}/{slug}/{upload_id}-{file_name}"
+    try:
+        s3_client = boto3.client(
+            "s3",
+            endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+            aws_access_key_id=access_key_id,
+            aws_secret_access_key=secret_access_key,
+            region_name="auto",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        upload_url = s3_client.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": bucket,
+                "Key": object_key,
+                "ContentType": "application/octet-stream",
+            },
+            ExpiresIn=900,
+        )
+    except (BotoCoreError, ClientError, ValueError):
+        logger.exception("Could not sign a Cloudflare R2 package upload.")
+        raise HTTPException(status_code=503, detail="Cloudflare R2 uploads are temporarily unavailable.")
+
+    return {
+        "uploadId": upload_id,
+        "objectKey": object_key,
+        "uploadUrl": upload_url,
+        "fileName": file_name,
     }

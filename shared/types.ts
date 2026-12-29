@@ -287,6 +287,7 @@ export interface PlayerProfileRecord extends PublicPlayerSummary {
   wishlist: PlayerProfileGame[];
   achievements: PlayerProfileAchievement[];
   friendStatus: 'none' | 'pending_sent' | 'pending_received' | 'accepted';
+  detailsUnavailable?: boolean;
 }
 
 export interface PlayerProfileUpdate {

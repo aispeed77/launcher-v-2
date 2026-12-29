@@ -15,6 +15,7 @@ import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/fir
 import type { DocumentData, Firestore, Transaction } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import type { AfricaNewsItem, LauncherMirror, LinkVerificationResult } from './shared/types.ts';
+import { presignR2Request } from './shared/r2.ts';
 import {
   DEVELOPER_COINS_PER_USD,
   DEVELOPER_REVENUE_SHARE_PERCENT,
@@ -1257,12 +1258,15 @@ async function startServer() {
       const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
       const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`);
       const verifyPath = `/?launcherCode=${code}&autoGoogle=1`;
+      const webAppBase = (process.env.EXALT_LAUNCHER_WEB_URL || '').trim().replace(/\/+$/, '');
       res.json({
         code,
         deviceCode,
         expiresAt: new Date(expiresAt).toISOString(),
         verifyPath,
-        verifyUrl: `${proto}://${host}${verifyPath}`,
+        verifyUrl: webAppBase
+          ? `${webAppBase}${verifyPath}`
+          : `${proto}://${host}${verifyPath}`,
       });
     } catch (error) {
       console.error('Could not start launcher pairing:', error);
@@ -2453,7 +2457,58 @@ async function startServer() {
     }
   });
 
-  // ---- Real .exe / package uploads (max 4 GB, SHA-256 hashed on stream) ----
+  app.post('/api/r2/upload-policy', rateLimit(20, 60_000), async (req, res) => {
+    const user = await verifyFirebaseIdToken(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in with a verified account to upload builds.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({ error: 'Please verify your email address before uploading builds.' });
+      return;
+    }
+
+    const slug = String(req.body?.gameSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 80);
+    const fileName = String(req.body?.fileName || '').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 96);
+    const fileSizeBytes = Number(req.body?.fileSizeBytes);
+    const extension = ALLOWED_UPLOAD_EXTENSIONS.find((ext) => fileName.toLowerCase().endsWith(ext));
+    if (!slug || !fileName || fileName.includes('..') || !extension) {
+      res.status(400).json({ error: 'Invalid game slug or unsupported build file extension.' });
+      return;
+    }
+    if (!Number.isSafeInteger(fileSizeBytes) || fileSizeBytes <= 0 || fileSizeBytes > MAX_UPLOAD_SIZE_BYTES) {
+      res.status(413).json({ error: 'Build files must be between 1 byte and 4 GB.' });
+      return;
+    }
+
+    const accountId = (process.env.R2_ACCOUNT_ID || '').trim();
+    const bucket = (process.env.R2_BUCKET_NAME || 'exalt-builds').trim();
+    const accessKeyId = (process.env.R2_ACCESS_KEY_ID || '').trim();
+    const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+    if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
+      res.status(503).json({ error: 'Cloudflare R2 upload credentials are not configured.' });
+      return;
+    }
+
+    try {
+      const uploadId = `pkg_${crypto.randomBytes(16).toString('hex')}`;
+      const objectKey = `builds/${user.uid}/${slug}/${uploadId}-${fileName}`;
+      const uploadUrl = await presignR2Request({
+        credentials: { accountId, accessKeyId, secretAccessKey },
+        bucket,
+        key: objectKey,
+        method: 'PUT',
+        expiresSeconds: 900,
+        contentType: 'application/octet-stream',
+      });
+      res.json({ uploadId, objectKey, uploadUrl, fileName });
+    } catch (error) {
+      console.error('Could not sign a Cloudflare R2 package upload:', error);
+      res.status(503).json({ error: 'Cloudflare R2 uploads are temporarily unavailable.' });
+    }
+  });
+
+  // ---- Legacy local package uploads (max 4 GB, SHA-256 hashed on stream) ----
   app.post('/api/uploads/package', rateLimit(15, 60_000), async (req, res) => {
     const user = await verifyFirebaseIdToken(req);
     if (!user) {
@@ -2809,7 +2864,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/games/:gameId/download', rateLimit(30, 60_000), (req, res) => {
+  app.get('/api/games/:gameId/download', rateLimit(30, 60_000), async (req, res) => {
     cleanupEphemeralMaps();
     const gameId = String(req.params.gameId || '');
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(gameId)) {
@@ -2830,6 +2885,70 @@ async function startServer() {
     downloadTickets.delete(ticketParam);
 
     try {
+      const uploadedPackageSnapshot = await getServerFirestore().collection('uploadedPackages').doc(gameId).get();
+      if (uploadedPackageSnapshot.exists) {
+        const uploadedPackage = uploadedPackageSnapshot.data() || {};
+        const ownerUid = String(uploadedPackage.ownerUid || '');
+        const objectKey = String(uploadedPackage.objectKey || '');
+        const originalName = path.basename(String(uploadedPackage.originalName || 'build.exe'))
+          .replace(/[^a-zA-Z0-9._-]/g, '_')
+          .slice(0, 96);
+        if (
+          !/^[a-zA-Z0-9_-]{1,128}$/.test(ownerUid) ||
+          !objectKey.startsWith(`builds/${ownerUid}/`) ||
+          !/^pkg_[a-f0-9]{32}$/.test(gameId)
+        ) {
+          res.status(400).json({ error: 'Invalid Cloudflare R2 package metadata.' });
+          return;
+        }
+
+        const accountId = (process.env.R2_ACCOUNT_ID || '').trim();
+        const bucket = (process.env.R2_BUCKET_NAME || 'exalt-builds').trim();
+        const accessKeyId = (process.env.R2_ACCESS_KEY_ID || '').trim();
+        const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+        if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
+          res.status(503).json({ error: 'Cloudflare R2 downloads are not configured.' });
+          return;
+        }
+        const headUrl = await presignR2Request({
+          credentials: { accountId, accessKeyId, secretAccessKey },
+          bucket,
+          key: objectKey,
+          method: 'HEAD',
+          expiresSeconds: 60,
+        });
+        const headResponse = await fetch(headUrl, { method: 'HEAD', signal: AbortSignal.timeout(10_000) });
+        if (!headResponse.ok) {
+          res.status(404).json({ error: 'Uploaded package is not available in Cloudflare R2.' });
+          return;
+        }
+        const actualSize = Number(headResponse.headers.get('content-length') || 0);
+        const recordedSize = Number(uploadedPackage.fileSizeBytes);
+        if (
+          !Number.isSafeInteger(actualSize) ||
+          actualSize <= 0 ||
+          actualSize > MAX_UPLOAD_SIZE_BYTES ||
+          actualSize !== recordedSize
+        ) {
+          res.status(409).json({ error: 'Uploaded package size does not match its verified record.' });
+          return;
+        }
+
+        const downloadUrl = await presignR2Request({
+          credentials: { accountId, accessKeyId, secretAccessKey },
+          bucket,
+          key: objectKey,
+          method: 'GET',
+          expiresSeconds: 60,
+          query: {
+            'response-content-disposition': `attachment; filename="${originalName}"`,
+            'response-content-type': 'application/octet-stream',
+          },
+        });
+        res.redirect(302, downloadUrl);
+        return;
+      }
+
       ensureUploadsDir();
       const metaPath = resolveInsideUploads(`${gameId}.meta.json`);
       if (!fs.existsSync(metaPath)) {
@@ -2846,8 +2965,9 @@ async function startServer() {
       res.setHeader('Content-Disposition', `attachment; filename="${path.basename(meta.originalName).replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
       res.setHeader('X-EXALT-SHA256', meta.sha256);
       res.sendFile(filePath);
-    } catch {
-      res.status(400).json({ error: 'Invalid package request.' });
+    } catch (error) {
+      console.error('Could not prepare a launcher package download:', error);
+      if (!res.headersSent) res.status(503).json({ error: 'Package download is temporarily unavailable.' });
     }
   });
 

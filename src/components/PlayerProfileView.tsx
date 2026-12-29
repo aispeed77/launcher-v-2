@@ -9,7 +9,7 @@ import type {
   RegionCode,
 } from '../../shared/types.ts';
 import { fetchPlayerProfile, sendFriendRequest, updatePlayerProfile } from '../lib/store.ts';
-import { exaltApiUrl } from '../lib/api.ts';
+import { uploadUserMedia } from '../lib/uploads.ts';
 
 interface PlayerProfileViewProps {
   uid: string;
@@ -170,24 +170,8 @@ export function PlayerProfileView({
     setUploading(true);
     setError('');
     try {
-      const idToken = await user.getIdToken();
-      const response = await fetch(exaltApiUrl('/api/uploads/image'), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          'X-File-Name': file.name,
-          'Content-Type': file.type || 'image/png',
-        },
-        body: file,
-      });
-      const data: unknown = await response.json().catch(() => null);
-      if (!response.ok || !data || typeof data !== 'object' || !('url' in data) || typeof data.url !== 'string') {
-        const apiError = data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
-          ? data.error
-          : `Upload failed (HTTP ${response.status}).`;
-        throw new Error(apiError);
-      }
-      updateForm({ avatarUrl: data.url });
+      const url = await uploadUserMedia(user, file, 'avatar');
+      updateForm({ avatarUrl: url });
       setMessage('Profile picture uploaded. Save your profile to publish it.');
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : 'Could not upload your profile picture.');
@@ -304,6 +288,11 @@ export function PlayerProfileView({
 
       {error && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300">{error}</p>}
       {message && <p role="status" className="rounded-lg border border-[#B8FF2C]/20 bg-[#B8FF2C]/[0.06] px-4 py-3 text-sm text-[#B8FF2C]">{message}</p>}
+      {profile.detailsUnavailable && (
+        <p role="status" className="rounded-lg border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3 text-sm text-amber-200">
+          The profile service is unavailable. Showing public profile details; game and achievement showcases are temporarily hidden.
+        </p>
+      )}
 
       {isOwner && (
         <form onSubmit={(event) => void handleSaveProfile(event)} className="space-y-5 rounded-2xl border border-white/[0.08] bg-[#111419] p-5 sm:p-7">

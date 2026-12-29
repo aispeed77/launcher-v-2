@@ -10,3 +10,4 @@ preview_bucket_name = "exalt-builds-preview"
 
 [vars]
 R2_PUBLIC_DOMAIN = "https://cdn.exalt.gg"
+R2_BUCKET_NAME = "exalt-builds"

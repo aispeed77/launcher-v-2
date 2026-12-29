@@ -605,6 +605,27 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(developerId);
     }
 
+    // /uploadedPackages/{uploadId} stores private R2 download metadata.
+    match /uploadedPackages/{uploadId} {
+      function isValidUploadedPackage(d) {
+        return d.keys().hasAll(['ownerUid', 'objectKey', 'originalName', 'fileFormat', 'fileSizeBytes', 'sha256', 'createdAt'])
+          && d.keys().hasOnly(['ownerUid', 'objectKey', 'originalName', 'fileFormat', 'fileSizeBytes', 'sha256', 'createdAt'])
+          && uploadId.matches('^pkg_[a-f0-9]{32}$')
+          && d.ownerUid == request.auth.uid
+          && d.objectKey is string
+          && d.objectKey.matches('^builds/' + request.auth.uid + '/[a-z0-9-]{1,80}/' + uploadId + '-[A-Za-z0-9._-]{1,96}$')
+          && d.originalName is string && d.originalName.size() >= 1 && d.originalName.size() <= 96 && !d.originalName.matches('.*\\.\\..*')
+          && d.fileFormat in ['.exe', '.zip', '.msi', '.7z', '.tgz', '.gz']
+          && d.fileSizeBytes is number && d.fileSizeBytes > 0 && d.fileSizeBytes <= 4294967296
+          && d.sha256 is string && d.sha256.matches('^[a-fA-F0-9]{64}$')
+          && d.createdAt is timestamp && d.createdAt == request.time;
+      }
+
+      allow get, list: if false;
+      allow create: if isVerified() && isValidUploadedPackage(incoming());
+      allow update, delete: if false;
+    }
+
     // /games/{gameId}
     match /games/{gameId} {
       allow get: if isValidId(gameId) && (existing().approvalStatus == 'approved' || isAdmin() || (isSignedIn() && existing().developerUid == request.auth.uid));

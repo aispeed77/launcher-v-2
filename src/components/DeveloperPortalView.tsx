@@ -31,6 +31,8 @@ import {
   unlockAchievement,
 } from '../lib/store.ts';
 import { exaltApiUrl } from '../lib/api.ts';
+import { uploadUserMedia } from '../lib/uploads.ts';
+import { uploadGamePackage } from '../lib/packageUploads.ts';
 import { formatShortDate, getVideoEmbedUrl, isSafeHttpUrl, normalizeMediaUrl } from '../lib/media.ts';
 
 interface DeveloperPortalViewProps {
@@ -196,34 +198,12 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
     setUploadingFile(true);
     setUploadProgress(0);
     try {
-      const idToken = await user.getIdToken();
-      const result = await new Promise<{
-        uploadId: string;
-        fileName: string;
-        fileFormat: string;
-        fileSizeMb: number;
-        sha256: string;
-        downloadPath: string;
-      }>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', exaltApiUrl('/api/uploads/package'));
-        xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
-        xhr.setRequestHeader('X-File-Name', file.name);
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable) setUploadProgress(Math.round((ev.loaded / ev.total) * 100));
-        };
-        xhr.onload = () => {
-          try {
-            const parsed = JSON.parse(xhr.responseText || '{}');
-            if (xhr.status >= 200 && xhr.status < 300 && parsed.downloadPath) resolve(parsed);
-            else reject(new Error(parsed.error || `Upload failed (HTTP ${xhr.status}).`));
-          } catch {
-            reject(new Error(`Upload failed (HTTP ${xhr.status}).`));
-          }
-        };
-        xhr.onerror = () => reject(new Error('Network error while uploading build.'));
-        xhr.send(file);
-      });
+      const result = await uploadGamePackage(
+        user,
+        file,
+        title,
+        (progress) => setUploadProgress(progress),
+      );
 
       setDownloadMethod('upload');
       setDownloadUrl(`${window.location.origin}${result.downloadPath}`);
@@ -264,28 +244,15 @@ export function DeveloperPortalView({ user, isAdmin, onRequireSignIn, onCatalogC
     }
     setUploadingMedia(target);
     try {
-      const idToken = await user.getIdToken();
-      const resp = await fetch(exaltApiUrl(isTrailer ? '/api/uploads/trailer' : '/api/uploads/image'), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          'X-File-Name': file.name,
-          'Content-Type': file.type || (isTrailer ? 'video/mp4' : 'image/png'),
-        },
-        body: file,
-      });
-      const data = (await resp.json()) as { url?: string; error?: string };
-      if (!resp.ok || !data.url) {
-        throw new Error(data.error || `Upload failed (HTTP ${resp.status}).`);
-      }
-      if (target === 'cover') setCoverImage(data.url);
-      else if (target === 'logo') setLogoUrl(data.url);
-      else setTrailerUrl(data.url);
+      const url = await uploadUserMedia(user, file, isTrailer ? 'trailer' : 'image');
+      if (target === 'cover') setCoverImage(url);
+      else if (target === 'logo') setLogoUrl(url);
+      else setTrailerUrl(url);
       setMediaStatus(
         target === 'cover'
-          ? 'Cover image uploaded to EXALT Server.'
+          ? 'Cover image uploaded to EXALT Storage.'
           : target === 'logo'
-            ? 'Logo uploaded to EXALT Server.'
+            ? 'Logo uploaded to EXALT Storage.'
             : 'Short trailer uploaded and ready for inline playback.'
       );
     } catch (err) {

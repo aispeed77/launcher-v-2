@@ -10,6 +10,7 @@ const EXALT_DISCORD_APP_ID = '1587344409823940620';
 const SETTINGS_KEY = 'exalt_launcher_settings_v7';
 const SESSION_KEY = 'exalt_launcher_session_v7';
 const EXALT_SERVER_URL = 'https://ais-pre-hoqdduh3mbnkiddocio75s-487239169886.europe-west2.run.app';
+const EXALT_WEB_APP_URL = 'https://launcher-v-2-beta.vercel.app';
 const IS_BROWSER_HTTP = !tauriCore && (window.location.protocol === 'http:' || window.location.protocol === 'https:');
 const DEFAULT_SERVER_URL =
   IS_BROWSER_HTTP
@@ -1424,7 +1425,8 @@ async function startGooglePairing() {
   }
   const data = res.data;
   const deviceCode = data.deviceCode;
-  currentVerifyUrl = `${apiBase()}${data.verifyPath || `/?launcherCode=${data.code}&autoGoogle=1`}`;
+  const webAppBase = IS_BROWSER_HTTP ? window.location.origin : EXALT_WEB_APP_URL;
+  currentVerifyUrl = new URL(data.verifyPath || `/?launcherCode=${data.code}&autoGoogle=1`, webAppBase).toString();
   document.getElementById('pair-start-box').classList.add('hidden');
   document.getElementById('pair-code-box').classList.remove('hidden');
   document.getElementById('pair-code-value').textContent = data.code;

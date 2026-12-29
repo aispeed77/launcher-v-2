@@ -4,5 +4,8 @@
       "database": "ai-studio-08de8e59-ee76-49ff-a78d-f8c1174c5468",
       "rules": "firestore.rules"
     }
-  ]
+  ],
+  "storage": {
+    "rules": "storage.rules"
+  }
 }

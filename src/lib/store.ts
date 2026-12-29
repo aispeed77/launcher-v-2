@@ -195,10 +195,108 @@ function mapProfileAchievements(value: unknown): PlayerProfileRecord['achievemen
   });
 }
 
+async function fetchBasicPlayerProfile(uid: string, viewer?: User | null): Promise<PlayerProfileRecord> {
+  const profileSnapshot = await getDoc(doc(db, 'users', uid));
+  if (!profileSnapshot.exists()) {
+    throw new Error('Player profile not found.');
+  }
+
+  const profile = profileSnapshot.data();
+  const isOwner = viewer?.uid === uid;
+  const visibility = isPlayerProfileVisibility(profile.visibility) ? profile.visibility : 'public';
+  if (!isOwner && visibility !== 'public') {
+    throw new Error('This player profile is not available.');
+  }
+
+  const libraryItems = isOwner
+    ? (await getDocs(query(collection(db, 'libraryItems'), where('userId', '==', uid), limit(120))))
+      .docs
+      .map((item) => {
+        const data = item.data();
+        return {
+          id: String(data.gameId || ''),
+          title: String(data.gameTitle || 'Game').slice(0, 100),
+          coverImage: typeof data.coverImage === 'string' ? data.coverImage : undefined,
+          logoUrl: typeof data.logoUrl === 'string' ? data.logoUrl : undefined,
+          ownershipStatus: data.ownershipStatus === 'owned' ? 'owned' as const : 'wishlist' as const,
+        };
+      })
+      .filter((item) => item.id)
+    : [];
+  const achievements = isOwner
+    ? (await getDocs(query(collection(db, 'userAchievements'), where('userId', '==', uid), limit(100))))
+      .docs
+      .map((achievement) => {
+        const data = achievement.data();
+        return {
+          id: String(data.achievementId || achievement.id),
+          title: String(data.title || 'Achievement').slice(0, 80),
+          pointsReward: Number(data.pointsReward || 0),
+        };
+      })
+      .sort((left, right) => right.pointsReward - left.pointsReward)
+      .slice(0, 24)
+    : [];
+
+  const showCurrentlyPlaying = isOwner && profile.showCurrentlyPlaying !== false;
+  const currentlyPlayingGameId = showCurrentlyPlaying && typeof profile.currentlyPlayingGameId === 'string'
+    ? profile.currentlyPlayingGameId
+    : undefined;
+  const currentlyPlaying = currentlyPlayingGameId
+    ? libraryItems.find((item) => item.id === currentlyPlayingGameId && item.ownershipStatus === 'owned')
+    : undefined;
+  const rawLinks = isRecord(profile.socialLinks) ? profile.socialLinks : {};
+  const socialLinks: PlayerSocialLinks = {};
+  for (const key of ['website', 'discord', 'twitch', 'youtube'] as const) {
+    const value = rawLinks[key];
+    if (typeof value !== 'string' || value.length > 300) continue;
+    try {
+      if (new URL(value).protocol === 'https:') socialLinks[key] = value;
+    } catch {
+      // Ignore malformed legacy profile links.
+    }
+  }
+
+  return {
+    uid,
+    displayName: typeof profile.displayName === 'string' ? profile.displayName : 'EXALT Player',
+    handle: typeof profile.handle === 'string' ? profile.handle : uid.slice(0, 8),
+    avatarUrl: typeof profile.avatarUrl === 'string' ? profile.avatarUrl : undefined,
+    bio: typeof profile.bio === 'string' ? profile.bio : undefined,
+    region: isRegionCode(profile.region) ? profile.region : 'GLOBAL',
+    visibility,
+    socialLinks,
+    currentlyPlayingGameId: currentlyPlaying?.id,
+    currentlyPlaying: currentlyPlaying
+      ? { id: currentlyPlaying.id, title: currentlyPlaying.title, coverImage: currentlyPlaying.coverImage, logoUrl: currentlyPlaying.logoUrl }
+      : undefined,
+    showOwnedGames: isOwner && profile.showOwnedGames !== false,
+    showWishlist: isOwner && profile.showWishlist !== false,
+    showAchievements: isOwner && profile.showAchievements !== false,
+    showCurrentlyPlaying,
+    showSocialLinks: profile.showSocialLinks !== false,
+    ownedGames: libraryItems.filter((item) => item.ownershipStatus === 'owned').slice(0, 12),
+    wishlist: libraryItems.filter((item) => item.ownershipStatus === 'wishlist').slice(0, 12),
+    achievements,
+    friendStatus: 'none',
+    detailsUnavailable: !isOwner,
+  };
+}
+
 export async function fetchPlayerProfile(uid: string, viewer?: User | null): Promise<PlayerProfileRecord> {
   const headers: Record<string, string> = {};
   if (viewer) headers.Authorization = `Bearer ${await viewer.getIdToken()}`;
-  const response = await fetch(exaltApiUrl(`/api/profiles/${encodeURIComponent(uid)}`), { headers });
+  let response: Response;
+  try {
+    response = await fetch(exaltApiUrl(`/api/profiles/${encodeURIComponent(uid)}`), { headers });
+  } catch (error) {
+    console.warn('Player profile API is unavailable; attempting a Firestore profile read.', error);
+    return fetchBasicPlayerProfile(uid, viewer);
+  }
+  if (response.status === 404 || response.status >= 500) {
+    console.warn(`Player profile API returned HTTP ${response.status}; attempting a Firestore profile read.`);
+    return fetchBasicPlayerProfile(uid, viewer);
+  }
 
   let responseBody: unknown;
   try {
