@@ -1,0 +1,12 @@
+# Cloudflare Pages + R2 configuration for EXALT
+name = "exalt-platform"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "dist"
+
+[[r2_buckets]]
+binding = "EXALT_BUILDS"
+bucket_name = "exalt-builds"
+preview_bucket_name = "exalt-builds-preview"
+
+[vars]
+R2_PUBLIC_DOMAIN = "https://cdn.exalt.gg"

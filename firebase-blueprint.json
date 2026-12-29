@@ -1,0 +1,656 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Registry document identifying an authorized platform administrator.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "grantedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "grantedAt", "grantedBy"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public gamer profile without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "bio": { "type": "string", "maxLength": 400 },
+        "region": { "type": "string", "enum": ["GLOBAL", "KE", "NG", "ZA", "GH", "EU"] },
+        "visibility": { "type": "string", "enum": ["public", "friends", "private"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "handle", "region", "visibility", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated private PII record accessible only to the account owner or platform admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "preferredCurrency": { "type": "string", "enum": ["USD", "KES", "NGN", "ZAR", "EUR"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "preferredCurrency", "updatedAt"]
+    },
+    "ExaltPlayerProfile": {
+      "title": "ExaltPlayerProfile",
+      "description": "Server-managed EXALT gaming identity keyed by the verified Firebase UID.",
+      "type": "object",
+      "properties": {
+        "playerId": { "type": "string", "maxLength": 15, "pattern": "^EX-[A-F0-9]{12}$" },
+        "firebaseUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "email": { "type": "string", "maxLength": 180 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["playerId", "firebaseUid", "username", "displayName", "email", "photoURL", "createdAt", "lastLoginAt"]
+    },
+    "DeveloperStudio": {
+      "title": "DeveloperStudio",
+      "description": "Game developer studio profile requiring admin approval before publishing live builds.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studioName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "country": { "type": "string", "maxLength": 60 },
+        "website": { "type": "string", "maxLength": 300 },
+        "bio": { "type": "string", "maxLength": 600 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "studioName", "country", "status", "createdAt", "updatedAt"]
+    },
+    "GameListing": {
+      "title": "GameListing",
+      "description": "Published or pending PC game listing with build metadata or verified external download URL.",
+      "type": "object",
+      "properties": {
+        "developerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "developerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "publisherName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "summary": { "type": "string", "minLength": 10, "maxLength": 260 },
+        "description": { "type": "string", "minLength": 20, "maxLength": 3000 },
+        "releaseKind": { "type": "string", "enum": ["game", "app"] },
+        "fileFormat": { "type": "string", "maxLength": 16 },
+        "genre": { "type": "string", "enum": ["Action", "Racing", "RPG", "Strategy", "Stealth", "Shooter", "Adventure", "Indie", "App", "Tools"] },
+        "regionOrigin": { "type": "string", "maxLength": 60 },
+        "isAfrican": { "type": "boolean" },
+        "distributionType": { "type": "string", "enum": ["free", "paid", "demo", "early_access", "free_weekend"] },
+        "priceUsd": { "type": "number" },
+        "discountPercent": { "type": "number" },
+        "coverImage": { "type": "string", "maxLength": 500 },
+        "bannerImage": { "type": "string", "maxLength": 500 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "trailerUrl": { "type": "string", "maxLength": 500 },
+        "supportedOs": { "type": "array" },
+        "minSpecs": { "type": "object" },
+        "recSpecs": { "type": "object" },
+        "version": { "type": "string", "maxLength": 32 },
+        "downloadMethod": { "type": "string", "enum": ["upload", "external"] },
+        "downloadUrl": { "type": "string", "maxLength": 600 },
+        "downloadHost": { "type": "string", "maxLength": 120 },
+        "checksumSha256": { "type": "string", "maxLength": 64 },
+        "fileSizeMb": { "type": "number" },
+        "isDirectPackage": { "type": "boolean" },
+        "launcherOnly": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected", "suspended"] },
+        "featured": { "type": "boolean" },
+        "releaseDate": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "developerUid",
+        "developerName",
+        "title",
+        "slug",
+        "summary",
+        "description",
+        "genre",
+        "isAfrican",
+        "distributionType",
+        "priceUsd",
+        "discountPercent",
+        "version",
+        "downloadMethod",
+        "isDirectPackage",
+        "approvalStatus",
+        "featured",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GameReview": {
+      "title": "GameReview",
+      "description": "User review and rating for a specific game.",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "rating": { "type": "number" },
+        "recommended": { "type": "boolean" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["gameId", "authorUid", "authorName", "rating", "recommended", "title", "body", "createdAt", "updatedAt"]
+    },
+    "CommunityPost": {
+      "title": "CommunityPost",
+      "description": "Discussion, guide, bug report, or announcement inside a game community hub.",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "category": { "type": "string", "enum": ["discussion", "guide", "bug_report", "announcement"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "body": { "type": "string", "minLength": 5, "maxLength": 3000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["gameId", "authorUid", "authorName", "category", "title", "body", "createdAt", "updatedAt"]
+    },
+    "LibraryItem": {
+      "title": "LibraryItem",
+      "description": "User-owned or wishlisted game entry powering the EXALT Launcher library.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameTitle": { "type": "string", "maxLength": 100 },
+        "coverImage": { "type": "string", "maxLength": 500 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "checksumSha256": { "type": "string", "maxLength": 64 },
+        "version": { "type": "string", "maxLength": 32 },
+        "lastVerifiedAt": { "type": "string", "format": "date-time" },
+        "ownershipStatus": { "type": "string", "enum": ["owned", "wishlist"] },
+        "installed": { "type": "boolean" },
+        "favorite": { "type": "boolean" },
+        "playtimeMinutes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "gameId", "gameTitle", "ownershipStatus", "installed", "favorite", "playtimeMinutes", "createdAt", "updatedAt"]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Purchase receipt or free claim record with sandbox payment verification status.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameTitle": { "type": "string", "maxLength": 100 },
+        "amountUsd": { "type": "number" },
+        "currency": { "type": "string", "enum": ["USD", "KES", "NGN", "ZAR", "EUR"] },
+        "localAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["free", "wallet_balance", "card_sandbox", "mpesa_sandbox"] },
+        "paymentStatus": { "type": "string", "enum": ["claimed", "paid", "sandbox_confirmed", "refund_requested", "refunded"] },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "developerCoinsEarned": { "type": "number" },
+        "discountCode": { "type": "string", "maxLength": 32 },
+        "receiptCode": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "gameId", "gameTitle", "amountUsd", "currency", "localAmount", "paymentMethod", "paymentStatus", "receiptCode", "createdAt", "updatedAt"]
+    },
+    "ModerationReport": {
+      "title": "ModerationReport",
+      "description": "User-submitted report targeting a game, review, community post, or user.",
+      "type": "object",
+      "properties": {
+        "reporterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["game", "review", "post", "user"] },
+        "targetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 100 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["open", "reviewed", "resolved", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "targetType", "targetId", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative audit record.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "Promotion": {
+      "title": "Promotion",
+      "description": "Storefront discount code managed by admins.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[A-Z0-9\\-]+$" },
+        "discountPercent": { "type": "number" },
+        "active": { "type": "boolean" },
+        "label": { "type": "string", "maxLength": 80 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "discountPercent", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Platform-wide news, media, sale spotlight, or update managed by admins.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 60 },
+        "category": { "type": "string", "enum": ["news", "media", "sale", "update"] },
+        "mediaType": { "type": "string", "enum": ["none", "image", "video"] },
+        "mediaUrl": { "type": "string", "maxLength": 600 },
+        "ctaLabel": { "type": "string", "maxLength": 40 },
+        "ctaUrl": { "type": "string", "maxLength": 600 },
+        "pinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "authorUid", "createdAt", "updatedAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend request linking two gamer accounts.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromName": { "type": "string", "maxLength": 60 },
+        "toUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toName": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "toUid", "toName", "status", "createdAt", "updatedAt"]
+    },
+    "UserWallet": {
+      "title": "UserWallet",
+      "description": "Per-user EXALT Wallet (USD, deposits paused) and Points balance.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "balanceUsd": { "type": "number" },
+        "pointsBalance": { "type": "number" },
+        "lifetimePointsEarned": { "type": "number" },
+        "currency": { "type": "string", "enum": ["USD"] },
+        "depositsEnabled": { "type": "boolean" },
+        "lastTxId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "balanceUsd", "pointsBalance", "lifetimePointsEarned", "currency", "depositsEnabled", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable ledger record for voucher redemptions, achievement points, or admin adjustments.",
+      "type": "object",
+      "properties": {
+        "txId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "txType": { "type": "string", "enum": ["voucher", "achievement", "admin_adjust", "purchase"] },
+        "amountUsd": { "type": "number" },
+        "points": { "type": "number" },
+        "description": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "refId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["txId", "userId", "txType", "amountUsd", "points", "description", "refId", "createdAt"]
+    },
+    "Voucher": {
+      "title": "Voucher",
+      "description": "Admin-issued Steam-like EXALT gift voucher code for wallet credit and/or points.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "rewardType": { "type": "string", "enum": ["wallet", "points", "both"] },
+        "walletAmountUsd": { "type": "number" },
+        "pointsAmount": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "active": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 120 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "cardTheme": { "type": "string", "enum": ["lime", "gold", "graphite", "ember"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "rewardType", "walletAmountUsd", "pointsAmount", "maxUses", "usedCount", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "VoucherRedemption": {
+      "title": "VoucherRedemption",
+      "description": "Immutable receipt proving a user redeemed a specific EXALT voucher code once.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "voucherCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "walletAmountUsd": { "type": "number" },
+        "pointsAmount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "voucherCode", "walletAmountUsd", "pointsAmount", "createdAt"]
+    },
+    "UserAchievement": {
+      "title": "UserAchievement",
+      "description": "Immutable unlocked achievement awarded to a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "achievementId": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 80 },
+        "pointsReward": { "type": "number" },
+        "gameId": { "type": "string", "maxLength": 128 },
+        "unlockedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "achievementId", "title", "pointsReward", "unlockedAt"]
+    },
+    "DeveloperWallet": {
+      "title": "DeveloperWallet",
+      "description": "Developer Coins earned from paid game and .exe app sales (100 coins per $1.00 USD).",
+      "type": "object",
+      "properties": {
+        "developerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "coinsBalance": { "type": "number" },
+        "lifetimeCoinsEarned": { "type": "number" },
+        "totalSalesCount": { "type": "number" },
+        "grossRevenueUsd": { "type": "number" },
+        "lastOrderId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["developerUid", "coinsBalance", "lifetimeCoinsEarned", "totalSalesCount", "grossRevenueUsd", "updatedAt"]
+    },
+    "DeveloperCoinEvent": {
+      "title": "DeveloperCoinEvent",
+      "description": "Immutable receipt of Developer Coins awarded to a studio from a wallet-balance game purchase.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "developerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameTitle": { "type": "string", "maxLength": 100 },
+        "amountUsd": { "type": "number" },
+        "coinsEarned": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "developerUid", "buyerUid", "gameId", "gameTitle", "amountUsd", "coinsEarned", "createdAt"]
+    },
+    "GameInvite": {
+      "title": "GameInvite",
+      "description": "Steam-like game invitation sent from one player to another by username search.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "fromHandle": { "type": "string", "maxLength": 32 },
+        "toUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "gameId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "message": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "toUid", "toName", "gameId", "gameTitle", "status", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Per-user inbox notification for invites, friend requests, admin approvals, and gated developer updates.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromName": { "type": "string", "maxLength": 60 },
+        "type": { "type": "string", "enum": ["game_invite", "friend_request", "dev_approved", "dev_rejected", "game_approved", "game_rejected", "dev_announcement", "system"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "body": { "type": "string", "minLength": 2, "maxLength": 320 },
+        "refId": { "type": "string", "maxLength": 128 },
+        "gameId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "title", "body", "read", "createdAt"]
+    },
+    "PlatformLauncherSetting": {
+      "title": "PlatformLauncherSetting",
+      "description": "Admin-managed GitHub Release setup link for downloading EXALT Launcher.",
+      "type": "object",
+      "properties": {
+        "installerUrl": { "type": "string", "minLength": 8, "maxLength": 600, "pattern": "^https://.+" },
+        "version": { "type": "string", "maxLength": 32 },
+        "releaseNotes": { "type": "string", "maxLength": 240 },
+        "updatedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["installerUrl", "updatedBy", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Direct message thread between two EXALT players.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "maxLength": 128 },
+        "participants": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "lastMessage": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "lastSenderUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["threadId", "participants", "participantNames", "lastMessage", "lastSenderUid", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual direct chat message inside a thread.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["threadId", "senderUid", "senderName", "body", "createdAt"]
+    },
+    "FamilyGroup": {
+      "title": "FamilyGroup",
+      "description": "Family sharing circle allowing up to 5 members to share owned games.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "memberUids": { "type": "array" },
+        "memberNames": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "ownerName", "name", "memberUids", "memberNames", "createdAt", "updatedAt"]
+    },
+    "FamilyShare": {
+      "title": "FamilyShare",
+      "description": "Game title shared into a family sharing group by an owning member.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "gameId": { "type": "string", "maxLength": 128 },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "coverImage": { "type": "string", "maxLength": 500 },
+        "version": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "ownerUid", "ownerName", "gameId", "gameTitle", "createdAt"]
+    },
+    "GameGift": {
+      "title": "GameGift",
+      "description": "Game gift sent from one player to another, either free or paid via wallet balance.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "fromName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "toName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "gameId": { "type": "string", "maxLength": 128 },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "coverImage": { "type": "string", "maxLength": 500 },
+        "message": { "type": "string", "maxLength": 240 },
+        "amountUsd": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["free", "wallet_balance"] },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "toUid", "toName", "gameId", "gameTitle", "amountUsd", "paymentMethod", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "AdminRecord" },
+      "description": "Authorized platform admin records."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Public gamer profiles (zero PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "UserPrivateInfo" },
+      "description": "Isolated private account PII."
+    },
+    "/developers/{developerId}": {
+      "schema": { "$ref": "DeveloperStudio" },
+      "description": "Developer studio profiles and verification status."
+    },
+    "/games/{gameId}": {
+      "schema": { "$ref": "GameListing" },
+      "description": "Game catalog listings and verified external build metadata."
+    },
+    "/gameReviews/{reviewId}": {
+      "schema": { "$ref": "GameReview" },
+      "description": "User reviews linked to approved games."
+    },
+    "/communityPosts/{postId}": {
+      "schema": { "$ref": "CommunityPost" },
+      "description": "Game community hub discussions, guides, and bug reports."
+    },
+    "/libraryItems/{itemId}": {
+      "schema": { "$ref": "LibraryItem" },
+      "description": "User-owned and wishlisted games."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "OrderRecord" },
+      "description": "Purchase receipts, free claims, and refund requests."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "ModerationReport" },
+      "description": "User moderation reports."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "AuditLog" },
+      "description": "Immutable admin audit trail."
+    },
+    "/promotions/{promoId}": {
+      "schema": { "$ref": "Promotion" },
+      "description": "Active discount codes."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "Announcement" },
+      "description": "Platform announcements."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "FriendRequest" },
+      "description": "Social friend requests between players."
+    },
+    "/wallets/{userId}": {
+      "schema": { "$ref": "UserWallet" },
+      "description": "Private user wallet balance and EXALT points balance."
+    },
+    "/walletTransactions/{txId}": {
+      "schema": { "$ref": "WalletTransaction" },
+      "description": "Immutable wallet and points ledger entries."
+    },
+    "/vouchers/{voucherCode}": {
+      "schema": { "$ref": "Voucher" },
+      "description": "Admin-created EXALT voucher codes (no public listing)."
+    },
+    "/voucherRedemptions/{redemptionId}": {
+      "schema": { "$ref": "VoucherRedemption" },
+      "description": "Immutable voucher redemption receipts."
+    },
+    "/userAchievements/{docId}": {
+      "schema": { "$ref": "UserAchievement" },
+      "description": "Immutable unlocked player achievements."
+    },
+    "/developerWallets/{developerUid}": {
+      "schema": { "$ref": "DeveloperWallet" },
+      "description": "Developer Coins balances and sales totals per creator."
+    },
+    "/developerCoinEvents/{orderId}": {
+      "schema": { "$ref": "DeveloperCoinEvent" },
+      "description": "Immutable Developer Coin credit logs per paid order."
+    },
+    "/gameInvites/{inviteId}": {
+      "schema": { "$ref": "GameInvite" },
+      "description": "Game invitations between players."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "Notification" },
+      "description": "Per-user notifications for invites, friend requests, and approval-gated developer alerts."
+    },
+    "/platformSettings/{settingId}": {
+      "schema": { "$ref": "PlatformLauncherSetting" },
+      "description": "Platform-wide public launcher setup release configuration managed by admins."
+    },
+    "/chatThreads/{threadId}": {
+      "schema": { "$ref": "ChatThread" },
+      "description": "Direct message thread metadata between two players."
+    },
+    "/chatThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "ChatMessage" },
+      "description": "Direct chat messages inside a participant thread."
+    },
+    "/familyGroups/{groupId}": {
+      "schema": { "$ref": "FamilyGroup" },
+      "description": "Family sharing groups (up to 5 members)."
+    },
+    "/familyGroups/{groupId}/shares/{gameId}": {
+      "schema": { "$ref": "FamilyShare" },
+      "description": "Games shared with a family sharing group."
+    },
+    "/gameGifts/{giftId}": {
+      "schema": { "$ref": "GameGift" },
+      "description": "Game gifts sent between players."
+    }
+  }
+}

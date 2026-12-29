@@ -1,0 +1,2314 @@
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import { applicationDefault, cert, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { getFirestore as getAdminFirestore, Timestamp } from 'firebase-admin/firestore';
+import { z } from 'zod';
+import type { AfricaNewsItem, LauncherMirror, LinkVerificationResult } from './shared/types.ts';
+import { MAX_UPLOAD_SIZE_BYTES } from './shared/types.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const DIRECT_EXTENSIONS = ['.zip', '.exe', '.msi', '.7z', '.rar', '.tar.gz', '.tgz', '.appimage', '.deb', '.dmg', '.pak'];
+const APPROVED_HOSTS = [
+  'github.com',
+  'objects.githubusercontent.com',
+  'releases.githubusercontent.com',
+  'itch.io',
+  'archive.org',
+  'cloudflarestorage.com',
+  'r2.dev',
+  's3.amazonaws.com',
+  'storage.googleapis.com',
+  'cdn.exalt.gg',
+];
+
+const PACKAGE_CONTENT_TYPES = [
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/octet-stream',
+  'application/x-msdownload',
+  'application/x-msi',
+  'application/x-7z-compressed',
+  'application/gzip',
+  'application/x-tar',
+  'binary/octet-stream',
+];
+
+function isPrivateOrBlockedIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    const a = parts[0];
+    const b = parts[1];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('::ffff:')) {
+      return isPrivateOrBlockedIp(lower.replace('::ffff:', ''));
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeExternalUrl(rawUrl: string): Promise<{ parsed: URL; host: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Malformed URL format.');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only HTTP and HTTPS URLs are permitted.');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error('Internal or loopback hosts are blocked.');
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrBlockedIp(host)) {
+      throw new Error('Private or link-local IP addresses are blocked.');
+    }
+    return { parsed, host };
+  }
+
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error('Host could not be resolved.');
+  }
+
+  if (!addresses.length) {
+    throw new Error('Host returned no DNS records.');
+  }
+
+  for (const addr of addresses) {
+    if (isPrivateOrBlockedIp(addr.address)) {
+      throw new Error('Target host resolves to a restricted network address.');
+    }
+  }
+
+  return { parsed, host };
+}
+
+function detectExtension(urlStr: string, disposition?: string): string | undefined {
+  const haystack = `${urlStr} ${disposition || ''}`.toLowerCase();
+  for (const ext of DIRECT_EXTENSIONS) {
+    const cleanPath = haystack.split('?')[0];
+    if (cleanPath.endsWith(ext) || haystack.includes(`filename="${ext}`) || haystack.includes(`${ext}"`)) {
+      return ext;
+    }
+  }
+  return undefined;
+}
+
+function isApprovedHost(host: string): boolean {
+  return APPROVED_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+}
+
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimit(maxRequests: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${req.path}:${ip}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (bucket.count >= maxRequests) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait a moment and try again.' });
+      return;
+    }
+    bucket.count += 1;
+    next();
+  };
+}
+
+const verifyLinkSchema = z.object({
+  url: z.string().trim().min(8).max(600),
+});
+
+const hashCheckSchema = z.object({
+  sha256: z.string().trim().regex(/^[a-fA-F0-9]{64}$/, 'Checksum must be a valid 64-character hex SHA-256 digest.'),
+});
+
+// ---- Server-only Firebase config loader (never exposed to clients or launcher) ----
+interface ServerFirebaseConfig {
+  apiKey: string;
+  projectId: string;
+  databaseId: string;
+}
+
+let cachedServerFbConfig: ServerFirebaseConfig | null = null;
+function getServerFirebaseConfig(): ServerFirebaseConfig | null {
+  if (cachedServerFbConfig) return cachedServerFbConfig;
+  const envKey = (process.env.FIREBASE_WEB_API_KEY || '').trim();
+  const envProj = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  const envDb = (process.env.FIREBASE_DATABASE_ID || '').trim();
+  let fileConfig: Record<string, unknown> = {};
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      fileConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    }
+  } catch {
+    // Config missing or unreadable
+  }
+  const apiKey = envKey || String(fileConfig.apiKey || '');
+  const projectId = envProj || String(fileConfig.projectId || '');
+  if (!apiKey || !projectId) return null;
+
+  cachedServerFbConfig = {
+    apiKey,
+    projectId,
+    databaseId: envDb || String(fileConfig.firestoreDatabaseId || '(default)'),
+  };
+  return cachedServerFbConfig;
+}
+
+interface VerifiedAuthUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+  emailVerified: boolean;
+  idToken: string;
+}
+
+function getAdminApp() {
+  const existing = getApps()[0];
+  if (existing) return existing;
+
+  const projectId = process.env.FIREBASE_PROJECT_ID || getServerFirebaseConfig()?.projectId;
+  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (serviceAccountJson) {
+    let serviceAccount: Record<string, unknown>;
+    try {
+      serviceAccount = JSON.parse(serviceAccountJson) as Record<string, unknown>;
+    } catch {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must contain valid service-account JSON.');
+    }
+    return initializeApp({ credential: cert(serviceAccount as Parameters<typeof cert>[0]), projectId });
+  }
+  return initializeApp({ credential: applicationDefault(), projectId });
+}
+
+async function verifyFirebaseIdToken(reqOrToken: Request | string): Promise<VerifiedAuthUser | null> {
+  const authHeader = typeof reqOrToken === 'string'
+    ? reqOrToken
+    : String(reqOrToken.headers.authorization || '');
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  const idToken = match[1].trim();
+  if (!idToken || idToken.startsWith('gl_') || idToken.length > 4096) return null;
+  try {
+    const adminApp = getAdminApp();
+    const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken, true);
+    const user = await getAdminAuth(adminApp).getUser(decoded.uid);
+    return {
+      uid: user.uid,
+      email: (user.email || decoded.email || '').slice(0, 180),
+      displayName: (user.displayName || user.email?.split('@')[0] || 'EXALT Player').slice(0, 60),
+      photoURL: (user.photoURL || '').slice(0, 500),
+      emailVerified: user.emailVerified,
+      idToken,
+    };
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code && [
+      'auth/argument-error',
+      'auth/id-token-expired',
+      'auth/id-token-revoked',
+      'auth/invalid-id-token',
+      'auth/user-disabled',
+      'auth/user-not-found',
+    ].includes(code)) {
+      return null;
+    }
+    console.error('Firebase Admin token verification failed:', error);
+    return null;
+  }
+}
+
+interface ExaltPlayerProfile {
+  playerId: string;
+  firebaseUid: string;
+  username: string;
+  displayName: string;
+  email: string;
+  photoURL: string;
+  createdAt: string;
+  lastLoginAt: string;
+}
+
+function profileTimestamp(value: unknown, fallback: Timestamp): string {
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return new Date(value).toISOString();
+  return fallback.toDate().toISOString();
+}
+
+function defaultPlayerUsername(user: VerifiedAuthUser): string {
+  const requested = (user.email.split('@')[0] || user.displayName)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 32);
+  return requested.length >= 2 ? requested : `player_${user.uid.slice(0, 8)}`;
+}
+
+async function upsertExaltPlayerProfile(
+  user: VerifiedAuthUser,
+  updateLastLogin: boolean,
+): Promise<ExaltPlayerProfile> {
+  const firestore = getAdminFirestore(
+    getAdminApp(),
+    getServerFirebaseConfig()?.databaseId || '(default)',
+  );
+  const profileRef = firestore.collection('playerProfiles').doc(user.uid);
+  return firestore.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(profileRef);
+    const existing = snapshot.data() || {};
+    const now = Timestamp.now();
+    const createdAt = existing.createdAt instanceof Timestamp ? existing.createdAt : now;
+    const lastLoginAt = updateLastLogin || !(existing.lastLoginAt instanceof Timestamp)
+      ? now
+      : existing.lastLoginAt;
+    const profile = {
+      playerId: typeof existing.playerId === 'string'
+        ? existing.playerId
+        : `EX-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+      firebaseUid: user.uid,
+      username: typeof existing.username === 'string' ? existing.username : defaultPlayerUsername(user),
+      displayName: user.displayName || String(existing.displayName || 'EXALT Player'),
+      email: user.email || String(existing.email || ''),
+      photoURL: user.photoURL || String(existing.photoURL || ''),
+      createdAt,
+      lastLoginAt,
+      updatedAt: now,
+    };
+    transaction.set(profileRef, profile, { merge: true });
+    return {
+      playerId: profile.playerId,
+      firebaseUid: profile.firebaseUid,
+      username: profile.username,
+      displayName: profile.displayName,
+      email: profile.email,
+      photoURL: profile.photoURL,
+      createdAt: profileTimestamp(profile.createdAt, now),
+      lastLoginAt: profileTimestamp(profile.lastLoginAt, now),
+    };
+  });
+}
+
+// ---- Launcher Google Sign-In Pairing & Opaque Sessions (zero Firebase keys in launcher) ----
+interface LauncherPairingEntry {
+  code: string;
+  createdAt: number;
+  expiresAt: number;
+  status: 'pending' | 'approved' | 'consumed';
+  sessionToken?: string;
+}
+
+interface LauncherSession {
+  token: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+  emailVerified: boolean;
+  idToken: string;
+  createdAt: number;
+  expiresAt: number;
+  profile?: ExaltPlayerProfile;
+}
+
+const launcherPairings = new Map<string, LauncherPairingEntry>();
+const launcherSessions = new Map<string, LauncherSession>();
+const downloadTickets = new Map<string, { gameId: string; uid: string; expiresAt: number; used: boolean }>();
+const LAUNCHER_AUTH_STORE_PATH = path.join(os.tmpdir(), 'exalt-launcher-auth-v1.json');
+
+function loadPersistedLauncherAuth() {
+  try {
+    if (!fs.existsSync(LAUNCHER_AUTH_STORE_PATH)) return;
+    const raw = fs.readFileSync(LAUNCHER_AUTH_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      pairings?: Array<[string, LauncherPairingEntry]>;
+      sessions?: Array<[string, LauncherSession]>;
+    };
+    const now = Date.now();
+    if (Array.isArray(parsed.pairings)) {
+      for (const [k, v] of parsed.pairings) {
+        if (v && v.expiresAt > now && v.status !== 'consumed') {
+          launcherPairings.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable cache
+  }
+}
+
+function persistLauncherAuth() {
+  try {
+    const tmpPath = `${LAUNCHER_AUTH_STORE_PATH}.tmp`;
+    const data = JSON.stringify({
+      pairings: Array.from(launcherPairings.entries()),
+    });
+    fs.writeFileSync(tmpPath, data, 'utf8');
+    fs.renameSync(tmpPath, LAUNCHER_AUTH_STORE_PATH);
+  } catch {
+    // Non-fatal persistence failure
+  }
+}
+
+loadPersistedLauncherAuth();
+// Remove legacy on-disk launcher sessions, which included Firebase ID tokens.
+persistLauncherAuth();
+
+function cleanupEphemeralMaps() {
+  const now = Date.now();
+  let changed = false;
+  for (const [k, v] of launcherPairings.entries()) {
+    if (now > v.expiresAt || v.status === 'consumed') {
+      launcherPairings.delete(k);
+      changed = true;
+    }
+  }
+  for (const [k, v] of launcherSessions.entries()) {
+    if (now > v.expiresAt) {
+      launcherSessions.delete(k);
+      changed = true;
+    }
+  }
+  for (const [k, v] of downloadTickets.entries()) {
+    if (now > v.expiresAt || v.used) downloadTickets.delete(k);
+  }
+  if (changed) persistLauncherAuth();
+}
+
+function getLauncherSession(req: Request): LauncherSession | null {
+  const authHeader = String(req.headers.authorization || '');
+  const match = authHeader.match(/^Bearer\s+(gl_[a-zA-Z0-9_-]+)$/i);
+  if (!match) return null;
+  const session = launcherSessions.get(match[1]);
+  if (!session || Date.now() > session.expiresAt) {
+    if (session) launcherSessions.delete(match[1]);
+    return null;
+  }
+  return session;
+}
+
+async function authenticateWebOrLauncher(req: Request): Promise<{ uid: string; emailVerified: boolean; idToken?: string; viaLauncher: boolean } | null> {
+  const launcherSession = getLauncherSession(req);
+  if (launcherSession) {
+    return {
+      uid: launcherSession.uid,
+      emailVerified: launcherSession.emailVerified,
+      idToken: launcherSession.idToken,
+      viaLauncher: true,
+    };
+  }
+  const webUser = await verifyFirebaseIdToken(req);
+  if (webUser) {
+    return {
+      uid: webUser.uid,
+      emailVerified: webUser.emailVerified,
+      idToken: webUser.idToken,
+      viaLauncher: false,
+    };
+  }
+  return null;
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+// ---- SSRF-safe Africa Gaming News RSS/Atom Aggregator ----
+const AFRICA_NEWS_ALLOWED_HOSTS = [
+  'news.google.com',
+  'techcabal.com',
+  'techpoint.africa',
+  'disruptafrica.com',
+  'itnewsafrica.com',
+  'gamesindustry.biz',
+];
+
+const AFRICA_NEWS_FEEDS: Array<{ url: string; source: string; region: string; category: string }> = [
+  {
+    url: 'https://news.google.com/rss/search?q=Africa+video+games+OR+esports+OR+game+studios&hl=en-KE&gl=KE&ceid=KE:en',
+    source: 'Africa Gaming Wire',
+    region: 'Pan-Africa',
+    category: 'Industry',
+  },
+  {
+    url: 'https://news.google.com/rss/search?q=Kenya+OR+Nigeria+OR+South+Africa+gaming+studio+indie+game&hl=en&gl=US&ceid=US:en',
+    source: 'Indie Africa',
+    region: 'KE / NG / ZA',
+    category: 'Studios',
+  },
+  {
+    url: 'https://techcabal.com/feed/',
+    source: 'TechCabal',
+    region: 'Africa',
+    category: 'Tech & Games',
+  },
+  {
+    url: 'https://disruptafrica.com/feed/',
+    source: 'Disrupt Africa',
+    region: 'Africa',
+    category: 'Ecosystem',
+  },
+];
+
+let africaNewsCache: { fetchedAt: number; items: AfricaNewsItem[]; live: boolean; warning?: string } | null = null;
+const NEWS_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16) || 32))
+    .replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code) || 32))
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractTag(block: string, tag: string): string {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'i');
+  const m = block.match(re);
+  return m ? decodeXmlEntities(m[1]) : '';
+}
+
+const FALLBACK_NEWS_IMAGES: Array<{ match: RegExp; image: string }> = [
+  { match: /esport|tournament|arena|championship|league|valorant|fifa|fc\s?\d+|cup|finals/i, image: '/news/esports.jpg' },
+  { match: /expo|event|summit|conference|festival|showcase|week|award|comic con/i, image: '/news/expo.jpg' },
+  { match: /studio|indie|dev|developer|unity|unreal|godot|launch|funding|raise|seed/i, image: '/news/indie_dev.jpg' },
+  { match: /.*/, image: '/news/console_mobile.jpg' },
+];
+
+function pickNewsFallbackImage(text: string, index = 0): string {
+  for (const rule of FALLBACK_NEWS_IMAGES) {
+    if (rule.match.test(text) && rule.image !== '/news/console_mobile.jpg') return rule.image;
+  }
+  const pool = ['/news/esports.jpg', '/news/indie_dev.jpg', '/news/console_mobile.jpg', '/news/expo.jpg'];
+  return pool[index % pool.length];
+}
+
+function extractImageUrl(rawBlock: string): string | undefined {
+  const candidates: string[] = [];
+  const mediaContent = rawBlock.match(/<media:content[^>]+url=["']([^"']+)["']/i);
+  if (mediaContent) candidates.push(mediaContent[1]);
+  const mediaThumb = rawBlock.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i);
+  if (mediaThumb) candidates.push(mediaThumb[1]);
+  const enclosure = rawBlock.match(/<enclosure[^>]+type=["']image\/[^"']+["'][^>]+url=["']([^"']+)["']/i)
+    || rawBlock.match(/<enclosure[^>]+url=["']([^"']+)["'][^>]+type=["']image\/[^"']+["']/i);
+  if (enclosure) candidates.push(enclosure[1]);
+  const imgTag = rawBlock.match(/<img[^>]+src=["']([^"']+)["']/i);
+  if (imgTag) candidates.push(imgTag[1]);
+  const encoded = rawBlock.match(/<(?:content:encoded|description)[^>]*>([\s\S]*?)<\/(?:content:encoded|description)>/i);
+  if (encoded) {
+    const decoded = encoded[1]
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&amp;/g, '&');
+    const nestedImg = decoded.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (nestedImg) candidates.push(nestedImg[1]);
+  }
+  for (const raw of candidates) {
+    const cleaned = decodeXmlEntities(raw).trim();
+    if (isSafeHttpUrl(cleaned) && !/pixel|tracker|1x1|gravatar|avatar/i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return undefined;
+}
+
+const EDITORIAL_AFRICA_HIGHLIGHTS: AfricaNewsItem[] = [
+  {
+    id: 'ed_africa_indie',
+    title: 'Independent Studios Building Next-Gen PC Games Across Nairobi, Lagos & Cape Town',
+    summary: 'Follow African creators shipping verified PC games and Windows .exe tools directly to players through the EXALT Store and Launcher.',
+    url: 'https://techcabal.com',
+    source: 'EXALT Spotlight',
+    publishedAt: '2026-12-29T08:00:00.000Z',
+    region: 'East & West Africa',
+    category: 'Indie Studios',
+    imageUrl: '/news/indie_dev.jpg',
+    isEditorial: true,
+  },
+  {
+    id: 'ed_africa_esports',
+    title: 'Competitive Esports Arenas & Campus Leagues Driving Growth Across the Continent',
+    summary: 'LAN tournaments, community cups, and regional qualifiers continue to connect competitive PC and console players across Kenya, Nigeria, Ghana, and South Africa.',
+    url: 'https://disruptafrica.com',
+    source: 'EXALT Spotlight',
+    publishedAt: '2026-12-28T16:00:00.000Z',
+    region: 'Pan-Africa',
+    category: 'Esports',
+    imageUrl: '/news/esports.jpg',
+    isEditorial: true,
+  },
+  {
+    id: 'ed_africa_expo',
+    title: 'Showcases, Playtests & Developer Meetups Connecting African Gaming Communities',
+    summary: 'Demo booths, indie playtest sessions, and creator showcases give emerging studios direct player feedback before launch day.',
+    url: 'https://techcabal.com',
+    source: 'EXALT Spotlight',
+    publishedAt: '2026-12-27T12:00:00.000Z',
+    region: 'Africa',
+    category: 'Events & Expos',
+    imageUrl: '/news/expo.jpg',
+    isEditorial: true,
+  },
+  {
+    id: 'ed_africa_setup',
+    title: 'KSh Local Pricing & Direct Launcher Installs Built for African PC Players',
+    summary: 'Every game uploaded on EXALT supports KSh wallet pricing, SHA-256 file verification, and fast desktop launcher installs up to 4 GB.',
+    url: 'https://disruptafrica.com',
+    source: 'EXALT Spotlight',
+    publishedAt: '2026-12-26T10:00:00.000Z',
+    region: 'Kenya & Beyond',
+    category: 'Ecosystem',
+    imageUrl: '/news/console_mobile.jpg',
+    isEditorial: true,
+  },
+];
+
+function parseRssOrAtom(xml: string, meta: { source: string; region: string; category: string }): AfricaNewsItem[] {
+  const items: AfricaNewsItem[] = [];
+  const itemMatches = xml.match(/<(item|entry)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi) || [];
+  const gamingRelevance = /game|gaming|esport|studio|indie|playstation|xbox|nintendo|steam|unity|unreal|mobile gaming|console|developer|tech|startup|ai|kenya|nigeria|africa|south africa|ghana|egypt/i;
+
+  let idx = 0;
+  for (const rawBlock of itemMatches.slice(0, 18)) {
+    const title = extractTag(rawBlock, 'title').slice(0, 180);
+    if (!title) continue;
+    let link = extractTag(rawBlock, 'link');
+    if (!link) {
+      const hrefMatch = rawBlock.match(/<link[^>]+href=["']([^"']+)["']/i);
+      if (hrefMatch) link = decodeXmlEntities(hrefMatch[1]);
+    }
+    if (!isSafeHttpUrl(link)) continue;
+    const summary = (extractTag(rawBlock, 'description') || extractTag(rawBlock, 'summary') || '').slice(0, 260);
+    if (meta.source === 'TechCabal' || meta.source === 'Disrupt Africa') {
+      if (!/game|gaming|esport|studio|console|steam|indie|play|app/i.test(`${title} ${summary}`)) continue;
+    } else if (!gamingRelevance.test(`${title} ${summary}`)) {
+      continue;
+    }
+    const pubRaw = extractTag(rawBlock, 'pubDate') || extractTag(rawBlock, 'published') || extractTag(rawBlock, 'updated');
+    const pubDate = pubRaw && !Number.isNaN(Date.parse(pubRaw)) ? new Date(pubRaw).toISOString() : new Date().toISOString();
+    const id = crypto.createHash('sha1').update(`${meta.source}:${link}`).digest('hex').slice(0, 16);
+    const extractedImg = extractImageUrl(rawBlock);
+    items.push({
+      id,
+      title,
+      summary: summary || `Latest gaming update from ${meta.source}.`,
+      url: link,
+      source: meta.source,
+      publishedAt: pubDate,
+      region: meta.region,
+      category: meta.category,
+      imageUrl: extractedImg || pickNewsFallbackImage(`${title} ${summary} ${meta.category}`, idx),
+    });
+    idx += 1;
+  }
+  return items;
+}
+
+async function fetchAfricaGamingNews(forceRefresh = false): Promise<{ items: AfricaNewsItem[]; live: boolean; fetchedAt: string; warning?: string }> {
+  const now = Date.now();
+  if (!forceRefresh && africaNewsCache && now - africaNewsCache.fetchedAt < NEWS_CACHE_TTL_MS) {
+    return {
+      items: africaNewsCache.items,
+      live: africaNewsCache.live,
+      fetchedAt: new Date(africaNewsCache.fetchedAt).toISOString(),
+      warning: africaNewsCache.warning,
+    };
+  }
+
+  const results = await Promise.allSettled(
+    AFRICA_NEWS_FEEDS.map(async (feed) => {
+      const { parsed, host } = await assertSafeExternalUrl(feed.url);
+      if (parsed.protocol !== 'https:' || !AFRICA_NEWS_ALLOWED_HOSTS.includes(host)) {
+        throw new Error('News feed host not on allowlist.');
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch(parsed.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'EXALT-NewsWire/1.0 (+https://exalt.gg)',
+            Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9',
+          },
+        });
+        clearTimeout(timer);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const text = await resp.text();
+        return parseRssOrAtom(text.slice(0, 500_000), feed);
+      } catch (err) {
+        clearTimeout(timer);
+        throw err;
+      }
+    })
+  );
+
+  const merged: AfricaNewsItem[] = [];
+  const seenUrls = new Set<string>();
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      for (const item of r.value) {
+        if (seenUrls.has(item.url)) continue;
+        seenUrls.add(item.url);
+        merged.push(item);
+      }
+    }
+  }
+  merged.sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+  const capped = merged.slice(0, 18);
+
+  if (capped.length > 0) {
+    africaNewsCache = { fetchedAt: now, items: capped, live: true };
+    return { items: capped, live: true, fetchedAt: new Date(now).toISOString() };
+  }
+
+  const warning = 'Showing curated African gaming highlights while external RSS feeds are temporarily unreachable.';
+  africaNewsCache = { fetchedAt: now, items: EDITORIAL_AFRICA_HIGHLIGHTS, live: false, warning };
+  return { items: EDITORIAL_AFRICA_HIGHLIGHTS, live: false, fetchedAt: new Date(now).toISOString(), warning };
+}
+
+// ---- Safe uploads directory helpers (4 GB max, path traversal confined) ----
+const UPLOADS_ROOT = path.resolve(__dirname, 'uploads', 'packages');
+const ALLOWED_UPLOAD_EXTENSIONS = ['.exe', '.zip', '.msi', '.7z', '.tgz', '.gz'];
+
+function ensureUploadsDir() {
+  if (!fs.existsSync(UPLOADS_ROOT)) {
+    fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
+  }
+}
+
+function resolveInsideUploads(fileName: string): string {
+  const safeBase = path.basename(fileName);
+  const resolved = path.resolve(UPLOADS_ROOT, safeBase);
+  if (!resolved.startsWith(UPLOADS_ROOT + path.sep)) {
+    throw new Error('Invalid upload path.');
+  }
+  return resolved;
+}
+
+const MEDIA_ROOT = path.resolve(__dirname, 'uploads', 'media');
+const ALLOWED_IMAGE_EXT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+const ALLOWED_VIDEO_EXT_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.ogg': 'video/ogg',
+  '.m4v': 'video/mp4',
+};
+const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_TRAILER_UPLOAD_BYTES = 45 * 1024 * 1024;
+
+function ensureMediaDir() {
+  if (!fs.existsSync(MEDIA_ROOT)) {
+    fs.mkdirSync(MEDIA_ROOT, { recursive: true });
+  }
+}
+
+function resolveInsideMedia(fileName: string): string {
+  const safeBase = path.basename(fileName);
+  const resolved = path.resolve(MEDIA_ROOT, safeBase);
+  if (!resolved.startsWith(MEDIA_ROOT + path.sep)) {
+    throw new Error('Invalid media path.');
+  }
+  return resolved;
+}
+
+function isValidImageMagic(buf: Buffer, ext: string): boolean {
+  if (buf.length < 12) return false;
+  if (ext === '.png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (ext === '.gif') {
+    return buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38;
+  }
+  if (ext === '.webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function getRequestPublicOrigin(req: Request): string {
+  const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (envOrigin && /^https?:\/\//i.test(envOrigin)) return envOrigin;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  if (host) return `${proto}://${host}`;
+  return `http://127.0.0.1:${PORT}`;
+}
+
+// ---- Firestore REST helpers for server-proxied launcher calls ----
+function fsFieldString(f: Record<string, unknown> | undefined, key: string): string {
+  const v = f?.[key] as { stringValue?: string } | undefined;
+  return typeof v?.stringValue === 'string' ? v.stringValue : '';
+}
+function fsFieldNumber(f: Record<string, unknown> | undefined, key: string): number {
+  const v = f?.[key] as { integerValue?: string | number; doubleValue?: number } | undefined;
+  return Number(v?.integerValue ?? v?.doubleValue ?? 0);
+}
+function fsFieldBool(f: Record<string, unknown> | undefined, key: string): boolean {
+  const v = f?.[key] as { booleanValue?: boolean } | undefined;
+  return Boolean(v?.booleanValue);
+}
+function fsFieldSpecs(f: Record<string, unknown> | undefined, key: string) {
+  const v = f?.[key] as { mapValue?: { fields?: Record<string, unknown> } } | undefined;
+  const mf = v?.mapValue?.fields;
+  if (!mf) return undefined;
+  return {
+    os: fsFieldString(mf, 'os'),
+    cpu: fsFieldString(mf, 'cpu'),
+    ram: fsFieldString(mf, 'ram'),
+    gpu: fsFieldString(mf, 'gpu'),
+    storage: fsFieldString(mf, 'storage'),
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '100kb' }));
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (
+      req.path.startsWith('/api/launcher/') ||
+      req.path.startsWith('/api/news/') ||
+      /^\/api\/games\/[^/]+\/(launcher-ticket|download)$/.test(req.path)
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Expose-Headers', 'X-EXALT-SHA256, Content-Disposition, Content-Length');
+      if (req.path.startsWith('/api/launcher/auth/')) {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      service: 'exalt-api',
+      mode: 'free-games-production',
+    });
+  });
+
+  // SSRF-safe external download URL verifier
+  app.post('/api/verify-link', rateLimit(20, 60_000), async (req, res) => {
+    const parsedBody = verifyLinkSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Provide a valid HTTP/HTTPS download URL (8–600 characters).' });
+      return;
+    }
+
+    let currentUrl = parsedBody.data.url;
+    const checkedAt = new Date().toISOString();
+
+    try {
+      let hops = 0;
+      let finalResponse: globalThis.Response | null = null;
+      let finalHost = '';
+
+      while (hops <= 3) {
+        const { parsed, host } = await assertSafeExternalUrl(currentUrl);
+        finalHost = host;
+        currentUrl = parsed.toString();
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const resp = await fetch(currentUrl, {
+            method: 'HEAD',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: {
+              'User-Agent': 'EXALT-LinkVerifier/1.0 (+https://exalt.gg)',
+            },
+          });
+          clearTimeout(timer);
+
+          if (resp.status >= 300 && resp.status < 400) {
+            const loc = resp.headers.get('location');
+            if (!loc) {
+              finalResponse = resp;
+              break;
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            hops += 1;
+            continue;
+          }
+
+          finalResponse = resp;
+          break;
+        } catch (fetchErr) {
+          clearTimeout(timer);
+          throw fetchErr;
+        }
+      }
+
+      if (!finalResponse) {
+        const blocked: LinkVerificationResult = {
+          valid: false,
+          isDirectPackage: false,
+          classification: 'unreachable',
+          finalUrl: currentUrl,
+          host: finalHost,
+          reason: 'Too many redirects or no response from host.',
+          checkedAt,
+        };
+        res.json(blocked);
+        return;
+      }
+
+      const contentType = (finalResponse.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const disposition = finalResponse.headers.get('content-disposition') || undefined;
+      const contentLengthHeader = finalResponse.headers.get('content-length');
+      const contentLengthBytes = contentLengthHeader ? Number(contentLengthHeader) : undefined;
+      const ext = detectExtension(currentUrl, disposition);
+      const isHtml = contentType === 'text/html' || contentType === 'application/xhtml+xml';
+      const isAttachment = Boolean(disposition && disposition.toLowerCase().includes('attachment'));
+      const isPkgMime = PACKAGE_CONTENT_TYPES.includes(contentType);
+      const isDirect = !isHtml && (isAttachment || isPkgMime || Boolean(ext));
+      const trustedHost = isApprovedHost(finalHost);
+
+      const result: LinkVerificationResult = {
+        valid: finalResponse.ok && isDirect,
+        isDirectPackage: isDirect,
+        classification: isHtml ? 'webpage' : isDirect ? 'direct_package' : 'unreachable',
+        finalUrl: currentUrl,
+        host: finalHost,
+        statusCode: finalResponse.status,
+        contentType: contentType || 'unknown',
+        contentLengthBytes: Number.isFinite(contentLengthBytes) ? contentLengthBytes : undefined,
+        contentDisposition: disposition,
+        detectedExtension: ext,
+        reason: isHtml
+          ? 'URL points to a webpage (text/html), not a direct downloadable game package.'
+          : isDirect
+            ? `Direct downloadable package detected${trustedHost ? ' on an approved mirror host' : ''}.`
+            : `Host responded HTTP ${finalResponse.status} without a recognized package signature.`,
+        checkedAt,
+      };
+
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify URL.';
+      const isBlocked = /blocked|restricted|loopback|only http|malformed/i.test(msg);
+      const payload: LinkVerificationResult = {
+        valid: false,
+        isDirectPackage: false,
+        classification: isBlocked ? 'blocked' : 'unreachable',
+        finalUrl: currentUrl,
+        host: (() => {
+          try {
+            return new URL(currentUrl).hostname;
+          } catch {
+            return '';
+          }
+        })(),
+        reason: isBlocked
+          ? msg
+          : 'Remote host did not answer HEAD inspection from this network. Direct package URLs can still be reviewed manually by admins.',
+        checkedAt,
+      };
+      res.json(payload);
+    }
+  });
+
+  app.post('/api/hash-check', rateLimit(40, 60_000), (req, res) => {
+    const parsed = hashCheckSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ valid: false, error: parsed.error.issues[0]?.message || 'Invalid SHA-256 checksum.' });
+      return;
+    }
+    res.json({ valid: true, normalized: parsed.data.sha256.toLowerCase() });
+  });
+
+  app.get('/api/launcher/manifest/:gameId', rateLimit(60, 60_000), (req, res) => {
+    const gameId = String(req.params.gameId || '');
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(gameId)) {
+      res.status(400).json({ error: 'Invalid game identifier.' });
+      return;
+    }
+    res.json({
+      schemaVersion: '1.0',
+      gameId,
+      launcherMinVersion: '0.5.0',
+      supportedPlatforms: ['windows-x64', 'linux-x64'],
+      verification: 'sha256',
+      launcherOnlyDownload: true,
+    });
+  });
+
+  // ---- Automatic Africa Gaming News feed ----
+  app.get('/api/news/africa', rateLimit(30, 60_000), async (req, res) => {
+    const force = req.query.refresh === '1';
+    try {
+      const payload = await fetchAfricaGamingNews(force);
+      res.json(payload);
+    } catch {
+      res.json({
+        items: [],
+        live: false,
+        fetchedAt: new Date().toISOString(),
+        warning: 'Could not refresh Africa gaming news right now.',
+      });
+    }
+  });
+
+  // ---- Launcher Google Sign-In Pairing (zero Firebase keys in launcher) ----
+  app.post('/api/launcher/auth/start', rateLimit(20, 60_000), (req, res) => {
+    cleanupEphemeralMaps();
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    const bytes = crypto.randomBytes(8);
+    for (let i = 0; i < 8; i += 1) {
+      code += alphabet[bytes[i] % alphabet.length];
+    }
+    const now = Date.now();
+    const expiresAt = now + 15 * 60_000;
+    launcherPairings.set(code, { code, createdAt: now, expiresAt, status: 'pending' });
+    persistLauncherAuth();
+    const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`);
+    const verifyPath = `/?launcherCode=${code}&autoGoogle=1`;
+    res.json({
+      code,
+      expiresAt: new Date(expiresAt).toISOString(),
+      verifyPath,
+      verifyUrl: `${proto}://${host}${verifyPath}`,
+    });
+  });
+
+  app.post('/api/launcher/auth/approve', rateLimit(20, 60_000), async (req, res) => {
+    cleanupEphemeralMaps();
+    try {
+      const user = await verifyFirebaseIdToken(req);
+      if (!user) {
+        res.status(401).json({ error: 'Sign in with Google on the web app first.' });
+        return;
+      }
+      const rawCode = String(req.body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const entry = launcherPairings.get(rawCode);
+      if (!entry || Date.now() > entry.expiresAt) {
+        res.status(404).json({ error: 'Pairing code expired or not found. Generate a new code in the launcher.' });
+        return;
+      }
+      if (entry.status !== 'pending') {
+        res.status(409).json({ error: 'This pairing code has already been used.' });
+        return;
+      }
+      const profile = await upsertExaltPlayerProfile(user, true);
+      const sessionToken = `gl_${crypto.randomBytes(24).toString('base64url')}`;
+      const now = Date.now();
+      launcherSessions.set(sessionToken, {
+        token: sessionToken,
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName,
+        photoURL: user.photoURL,
+        emailVerified: user.emailVerified,
+        idToken: user.idToken,
+        createdAt: now,
+        expiresAt: now + 7 * 24 * 60 * 60_000,
+        profile,
+      });
+      entry.status = 'approved';
+      entry.sessionToken = sessionToken;
+      persistLauncherAuth();
+      res.json({ approved: true, displayName: user.displayName, email: user.email });
+    } catch (error) {
+      console.error('Could not approve launcher sign-in:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+    }
+  });
+
+  app.post('/api/launcher/auth/direct', rateLimit(20, 60_000), async (req, res) => {
+    cleanupEphemeralMaps();
+    try {
+      const user = await verifyFirebaseIdToken(req);
+      if (!user) {
+        res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
+        return;
+      }
+      const profile = await upsertExaltPlayerProfile(user, true);
+      const sessionToken = `gl_${crypto.randomBytes(24).toString('base64url')}`;
+      const now = Date.now();
+      const session: LauncherSession = {
+        token: sessionToken,
+        uid: user.uid,
+        displayName: user.displayName,
+        email: user.email,
+        photoURL: user.photoURL,
+        emailVerified: user.emailVerified,
+        idToken: user.idToken,
+        createdAt: now,
+        expiresAt: now + 7 * 24 * 60 * 60_000,
+        profile,
+      };
+      launcherSessions.set(sessionToken, session);
+      res.json({ session: { ...session, idToken: undefined } });
+    } catch (error) {
+      console.error('Could not create launcher session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+    }
+  });
+
+  app.get('/api/launcher/auth/me', rateLimit(60, 60_000), (req, res) => {
+    cleanupEphemeralMaps();
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Session expired. Please sign in with Google again.' });
+      return;
+    }
+    res.json({
+      user: {
+        uid: session.uid,
+        displayName: session.displayName,
+        email: session.email,
+        photoURL: session.photoURL,
+        emailVerified: session.emailVerified,
+        profile: session.profile,
+      },
+    });
+  });
+
+  app.post('/api/launcher/auth/refresh', rateLimit(30, 60_000), async (req, res) => {
+    cleanupEphemeralMaps();
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    try {
+      const user = await verifyFirebaseIdToken(`Bearer ${String(req.body?.idToken || '')}`);
+      if (!user) {
+        res.status(401).json({ error: 'Firebase session expired. Please sign in again.' });
+        return;
+      }
+      if (user.uid !== session.uid) {
+        res.status(409).json({ error: 'The saved Google account changed. Refreshing your launcher account.' });
+        return;
+      }
+      const profile = await upsertExaltPlayerProfile(user, false);
+      session.email = user.email;
+      session.displayName = user.displayName;
+      session.photoURL = user.photoURL;
+      session.emailVerified = user.emailVerified;
+      session.idToken = user.idToken;
+      session.expiresAt = Date.now() + 7 * 24 * 60 * 60_000;
+      session.profile = profile;
+      res.json({ session: { ...session, idToken: undefined } });
+    } catch (error) {
+      console.error('Could not refresh launcher session:', error);
+      res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
+    }
+  });
+
+  app.get('/api/launcher/auth/poll/:code', rateLimit(90, 60_000), (req, res) => {
+    cleanupEphemeralMaps();
+    const code = String(req.params.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const entry = launcherPairings.get(code);
+    if (!entry || Date.now() > entry.expiresAt) {
+      res.json({ status: 'expired' });
+      return;
+    }
+    if (entry.status === 'pending') {
+      res.json({ status: 'pending' });
+      return;
+    }
+    const session = entry.sessionToken ? launcherSessions.get(entry.sessionToken) : null;
+    entry.status = 'consumed';
+    launcherPairings.delete(code);
+    persistLauncherAuth();
+    if (!session) {
+      res.json({ status: 'expired' });
+      return;
+    }
+    res.json({
+      status: 'approved',
+      session: {
+        token: session.token,
+        uid: session.uid,
+        displayName: session.displayName,
+        email: session.email,
+        photoURL: session.photoURL,
+        emailVerified: session.emailVerified,
+        profile: session.profile,
+      },
+    });
+  });
+
+  app.post('/api/launcher/auth/logout', rateLimit(30, 60_000), (req, res) => {
+    const authHeader = String(req.headers.authorization || '');
+    const match = authHeader.match(/^Bearer\s+(gl_[a-zA-Z0-9_-]+)$/i);
+    if (match) {
+      launcherSessions.delete(match[1]);
+      persistLauncherAuth();
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/launcher/friends', rateLimit(40, 60_000), async (req, res) => {
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in with Google to view your friends.' });
+      return;
+    }
+    const cfg = getServerFirebaseConfig();
+    if (!cfg) {
+      res.json({ friends: [], pendingRequests: [] });
+      return;
+    }
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+      const querySide = async (field: 'fromUid' | 'toUid') => {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session.idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'friendRequests' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: field },
+                  op: 'EQUAL',
+                  value: { stringValue: session.uid },
+                },
+              },
+              limit: 40,
+            },
+          }),
+        });
+        if (!resp.ok) return [];
+        return (await resp.json()) as Array<{ document?: { name: string; fields?: Record<string, unknown> } }>;
+      };
+      const [outRows, inRows] = await Promise.all([querySide('fromUid'), querySide('toUid')]);
+      const friendsMap = new Map<string, { uid: string; displayName: string }>();
+      const pendingRequests: Array<{ id: string; fromName: string }> = [];
+      for (const row of [...outRows, ...inRows]) {
+        const doc = row.document;
+        if (!doc?.fields) continue;
+        const f = doc.fields;
+        const status = fsFieldString(f, 'status');
+        const fromUid = fsFieldString(f, 'fromUid');
+        const toUid = fsFieldString(f, 'toUid');
+        const fromName = fsFieldString(f, 'fromName') || 'Player';
+        const toName = fsFieldString(f, 'toName') || 'Player';
+        if (status === 'accepted') {
+          if (fromUid === session.uid && toUid) friendsMap.set(toUid, { uid: toUid, displayName: toName });
+          else if (toUid === session.uid && fromUid) friendsMap.set(fromUid, { uid: fromUid, displayName: fromName });
+        } else if (status === 'pending' && toUid === session.uid) {
+          pendingRequests.push({ id: doc.name.split('/').pop() || '', fromName });
+        }
+      }
+      res.json({ friends: Array.from(friendsMap.values()), pendingRequests });
+    } catch {
+      res.json({ friends: [], pendingRequests: [] });
+    }
+  });
+
+  // ---- Server-proxied Launcher Catalog, Library & Notifications (zero Firebase keys in launcher) ----
+  app.get('/api/launcher/catalog', rateLimit(40, 60_000), async (_req, res) => {
+    const cfg = getServerFirebaseConfig();
+    if (!cfg) {
+      res.json({ games: [] });
+      return;
+    }
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'games' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'approvalStatus' },
+                op: 'EQUAL',
+                value: { stringValue: 'approved' },
+              },
+            },
+            limit: 60,
+          },
+        }),
+      });
+      if (!resp.ok) {
+        res.json({ games: [] });
+        return;
+      }
+      const rows = (await resp.json()) as Array<{ document?: { name: string; fields?: Record<string, unknown> } }>;
+      const games = [];
+      for (const row of rows || []) {
+        const doc = row.document;
+        if (!doc?.fields) continue;
+        const f = doc.fields;
+        const id = doc.name.split('/').pop() || '';
+        const priceUsd = fsFieldNumber(f, 'priceUsd');
+        const discountPercent = fsFieldNumber(f, 'discountPercent');
+        games.push({
+          id,
+          title: fsFieldString(f, 'title') || 'Untitled',
+          developer: fsFieldString(f, 'developerName') || 'Independent Studio',
+          origin: fsFieldString(f, 'regionOrigin') || 'Global',
+          isAfrican: fsFieldBool(f, 'isAfrican'),
+          genre: fsFieldString(f, 'genre') || 'Indie',
+          releaseKind: fsFieldString(f, 'releaseKind') === 'app' ? 'app' : 'game',
+          priceUsd,
+          discountPercent,
+          isFree: priceUsd <= 0,
+          priceLabel: priceUsd <= 0 ? 'Free' : `KSh ${Math.round(priceUsd * (1 - discountPercent / 100) * 129).toLocaleString('en-KE')}`,
+          version: fsFieldString(f, 'version') || '1.0.0',
+          sizeBytes: Math.round(fsFieldNumber(f, 'fileSizeMb') * 1048576),
+          cover: fsFieldString(f, 'coverImage'),
+          logoUrl: fsFieldString(f, 'logoUrl'),
+          trailerUrl: fsFieldString(f, 'trailerUrl'),
+          summary: fsFieldString(f, 'summary'),
+          downloadUrl: fsFieldString(f, 'downloadUrl'),
+          sha256: fsFieldString(f, 'checksumSha256'),
+          launcherOnly: fsFieldBool(f, 'launcherOnly'),
+          minSpecs: fsFieldSpecs(f, 'minSpecs'),
+          recSpecs: fsFieldSpecs(f, 'recSpecs'),
+        });
+      }
+      res.json({ games });
+    } catch {
+      res.json({ games: [] });
+    }
+  });
+
+  app.get('/api/launcher/library', rateLimit(40, 60_000), async (req, res) => {
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in with Google to load your personal library.' });
+      return;
+    }
+    const cfg = getServerFirebaseConfig();
+    if (!cfg) {
+      res.json({ items: [] });
+      return;
+    }
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'libraryItems' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'userId' },
+                op: 'EQUAL',
+                value: { stringValue: session.uid },
+              },
+            },
+            limit: 100,
+          },
+        }),
+      });
+      if (!resp.ok) {
+        res.status(resp.status === 401 ? 401 : 502).json({ error: 'Could not load account library. Try signing in again.' });
+        return;
+      }
+      const rows = (await resp.json()) as Array<{ document?: { name: string; fields?: Record<string, unknown> } }>;
+      const items = [];
+      for (const row of rows || []) {
+        const doc = row.document;
+        if (!doc?.fields) continue;
+        const f = doc.fields;
+        const gameId = fsFieldString(f, 'gameId');
+        if (!gameId) continue;
+        items.push({
+          id: gameId,
+          title: fsFieldString(f, 'gameTitle') || 'Untitled',
+          cover: fsFieldString(f, 'coverImage'),
+          logoUrl: fsFieldString(f, 'logoUrl'),
+          sha256: fsFieldString(f, 'checksumSha256'),
+          version: fsFieldString(f, 'version') || '1.0.0',
+          lastVerifiedAt: fsFieldString(f, 'lastVerifiedAt') || null,
+          ownershipStatus: fsFieldString(f, 'ownershipStatus') || 'owned',
+          installed: fsFieldBool(f, 'installed'),
+          favorite: fsFieldBool(f, 'favorite'),
+          playtimeSeconds: Math.max(0, Math.round(fsFieldNumber(f, 'playtimeMinutes') * 60)),
+        });
+      }
+      res.json({ items });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach library service.' });
+    }
+  });
+
+  app.post('/api/launcher/library/sync', rateLimit(20, 60_000), async (req, res) => {
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in with Google before syncing.' });
+      return;
+    }
+    const cfg = getServerFirebaseConfig();
+    if (!cfg) {
+      res.status(500).json({ error: 'Server cloud sync unavailable.' });
+      return;
+    }
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 50) : [];
+    const writes = rawItems
+      .map((item: Record<string, unknown>) => {
+        const safeGameId = String(item.id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+        if (!safeGameId) return null;
+        const docId = `${session.uid}_${safeGameId}`.slice(0, 120);
+        const name = `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents/libraryItems/${docId}`;
+        const fields: Record<string, unknown> = {
+          userId: { stringValue: session.uid },
+          gameId: { stringValue: safeGameId },
+          gameTitle: { stringValue: String(item.title || 'Game').slice(0, 100) },
+          ownershipStatus: { stringValue: 'owned' },
+          installed: { booleanValue: Boolean(item.installed) },
+          favorite: { booleanValue: Boolean(item.favorite) },
+          playtimeMinutes: { integerValue: String(Math.max(0, Math.min(1000000, Math.round(Number(item.playtimeSeconds || 0) / 60)))) },
+        };
+        if (typeof item.cover === 'string' && isSafeHttpUrl(item.cover)) fields.coverImage = { stringValue: item.cover.slice(0, 500) };
+        if (typeof item.logoUrl === 'string' && isSafeHttpUrl(item.logoUrl)) fields.logoUrl = { stringValue: item.logoUrl.slice(0, 500) };
+        if (typeof item.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(item.sha256)) fields.checksumSha256 = { stringValue: item.sha256.toLowerCase() };
+        if (typeof item.version === 'string' && item.version.trim()) fields.version = { stringValue: item.version.trim().slice(0, 32) };
+        if (typeof item.lastVerifiedAt === 'string' && item.lastVerifiedAt.trim()) fields.lastVerifiedAt = { stringValue: item.lastVerifiedAt.trim().slice(0, 64) };
+        return {
+          update: { name, fields },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        };
+      })
+      .filter(Boolean);
+
+    if (writes.length === 0) {
+      res.json({ synced: 0 });
+      return;
+    }
+
+    try {
+      const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:commit`;
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ writes }),
+      });
+      if (!resp.ok) {
+        res.status(resp.status === 401 ? 401 : 502).json({ error: 'Library sync failed. Please sign in again.' });
+        return;
+      }
+      res.json({ synced: writes.length });
+    } catch {
+      res.status(502).json({ error: 'Unable to sync library right now.' });
+    }
+  });
+
+  app.get('/api/launcher/notifications', rateLimit(40, 60_000), async (req, res) => {
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const cfg = getServerFirebaseConfig();
+    if (!cfg) {
+      res.json({ notifications: [] });
+      return;
+    }
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'notifications' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'userId' },
+                op: 'EQUAL',
+                value: { stringValue: session.uid },
+              },
+            },
+            limit: 40,
+          },
+        }),
+      });
+      if (!resp.ok) {
+        res.json({ notifications: [] });
+        return;
+      }
+      const rows = (await resp.json()) as Array<{ document?: { name: string; fields?: Record<string, unknown> } }>;
+      const notifications = (rows || [])
+        .map((row) => {
+          const doc = row.document;
+          if (!doc?.fields) return null;
+          const f = doc.fields;
+          const id = doc.name.split('/').pop() || '';
+          const created = (f.createdAt as { timestampValue?: string } | undefined)?.timestampValue || '';
+          return {
+            id,
+            type: fsFieldString(f, 'type') || 'system',
+            title: fsFieldString(f, 'title'),
+            body: fsFieldString(f, 'body'),
+            fromName: fsFieldString(f, 'fromName'),
+            gameId: fsFieldString(f, 'gameId'),
+            read: fsFieldBool(f, 'read'),
+            createdAt: created,
+          };
+        })
+        .filter((n): n is NonNullable<typeof n> => Boolean(n && n.title))
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      res.json({ notifications });
+    } catch {
+      res.json({ notifications: [] });
+    }
+  });
+
+  app.post('/api/launcher/notifications/:id/read', rateLimit(40, 60_000), async (req, res) => {
+    const session = getLauncherSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const id = String(req.params.id || '');
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid notification ID.' });
+      return;
+    }
+    const cfg = getServerFirebaseConfig();
+    if (!cfg) {
+      res.status(500).json({ error: 'Unavailable.' });
+      return;
+    }
+    try {
+      const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents/notifications/${encodeURIComponent(id)}?updateMask.fieldPaths=read`;
+      const resp = await fetch(endpoint, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${session.idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: { read: { booleanValue: true } } }),
+      });
+      res.json({ ok: resp.ok });
+    } catch {
+      res.status(502).json({ ok: false });
+    }
+  });
+
+  // ---- Real .exe / package uploads (max 4 GB, SHA-256 hashed on stream) ----
+  app.post('/api/uploads/package', rateLimit(15, 60_000), async (req, res) => {
+    const user = await verifyFirebaseIdToken(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in with a verified account to upload builds.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({ error: 'Please verify your email address before uploading builds.' });
+      return;
+    }
+    const rawFileName = String(req.headers['x-file-name'] || 'build.exe');
+    const cleanFileName = path.basename(rawFileName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96) || 'build.exe';
+    const lowerName = cleanFileName.toLowerCase();
+    const matchedExt = ALLOWED_UPLOAD_EXTENSIONS.find((ext) => lowerName.endsWith(ext));
+    if (!matchedExt) {
+      res.status(400).json({ error: 'Only .exe, .zip, .msi, .7z, .tgz, or .gz build files are accepted.' });
+      return;
+    }
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (contentLength > MAX_UPLOAD_SIZE_BYTES) {
+      res.status(413).json({ error: 'Maximum upload size is 4 GB (4096 MB).' });
+      return;
+    }
+
+    ensureUploadsDir();
+    const uploadId = `pkg_${crypto.randomBytes(10).toString('hex')}`;
+    const storedName = `${uploadId}${matchedExt}`;
+    const targetPath = resolveInsideUploads(storedName);
+    const metaPath = resolveInsideUploads(`${uploadId}.meta.json`);
+    const hash = crypto.createHash('sha256');
+    let totalBytes = 0;
+    let aborted = false;
+
+    const writeStream = fs.createWriteStream(targetPath);
+
+    await new Promise<void>((resolve) => {
+      const fail = (status: number, message: string) => {
+        if (aborted) return;
+        aborted = true;
+        writeStream.destroy();
+        fs.rm(targetPath, { force: true }, () => undefined);
+        if (!res.headersSent) res.status(status).json({ error: message });
+        resolve();
+      };
+
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_UPLOAD_SIZE_BYTES) {
+          fail(413, 'Upload exceeded the 4 GB maximum limit.');
+          req.destroy();
+          return;
+        }
+        hash.update(chunk);
+        if (!writeStream.write(chunk)) {
+          req.pause();
+          writeStream.once('drain', () => req.resume());
+        }
+      });
+
+      req.on('end', () => {
+        if (aborted) return;
+        writeStream.end(() => {
+          if (totalBytes <= 0) {
+            fail(400, 'Uploaded file was empty.');
+            return;
+          }
+          const sha256 = hash.digest('hex');
+          const fileSizeMb = Math.max(0.1, Number((totalBytes / (1024 * 1024)).toFixed(2)));
+          const meta = {
+            uploadId,
+            storedName,
+            originalName: cleanFileName,
+            ext: matchedExt,
+            totalBytes,
+            fileSizeMb,
+            sha256,
+            uploadedBy: user.uid,
+            uploadedAt: new Date().toISOString(),
+          };
+          try {
+            fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+          } catch {
+            fail(500, 'Failed to save upload metadata.');
+            return;
+          }
+          res.json({
+            uploadId,
+            fileName: cleanFileName,
+            fileFormat: matchedExt,
+            fileSizeBytes: totalBytes,
+            fileSizeMb,
+            sha256,
+            downloadPath: `/api/games/${uploadId}/download`,
+          });
+          resolve();
+        });
+      });
+
+      req.on('error', () => fail(500, 'Upload interrupted.'));
+      writeStream.on('error', () => fail(507, 'Server storage write failed or disk is full.'));
+    });
+  });
+
+  // ---- Real Image Uploads (cover art, logos, announcement banners — max 10 MB) ----
+  app.post('/api/uploads/image', rateLimit(40, 60_000), async (req, res) => {
+    const user = await verifyFirebaseIdToken(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in with a verified account to upload images.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({ error: 'Please verify your email address before uploading images.' });
+      return;
+    }
+    const rawName = String(req.headers['x-file-name'] || 'image.png');
+    const cleanName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'image.png';
+    const rawContentType = String(req.headers['content-type'] || '').toLowerCase();
+    let ext = path.extname(cleanName).toLowerCase();
+    if (!ALLOWED_IMAGE_EXT_MIME[ext]) {
+      if (rawContentType.includes('png')) ext = '.png';
+      else if (rawContentType.includes('jpeg') || rawContentType.includes('jpg')) ext = '.jpg';
+      else if (rawContentType.includes('webp')) ext = '.webp';
+      else if (rawContentType.includes('gif')) ext = '.gif';
+      else {
+        res.status(400).json({ error: 'Only PNG, JPG, WEBP, or GIF images are supported.' });
+        return;
+      }
+    }
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (contentLength > MAX_IMAGE_UPLOAD_BYTES) {
+      res.status(413).json({ error: 'Image must be 10 MB or smaller.' });
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    await new Promise<void>((resolve) => {
+      const fail = (status: number, error: string) => {
+        if (aborted) return;
+        aborted = true;
+        if (!res.headersSent) res.status(status).json({ error });
+        resolve();
+      };
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_IMAGE_UPLOAD_BYTES) {
+          fail(413, 'Image exceeded the 10 MB limit.');
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        if (totalBytes < 16) {
+          fail(400, 'Uploaded image was empty.');
+          return;
+        }
+        const buf = Buffer.concat(chunks);
+        if (!isValidImageMagic(buf, ext)) {
+          fail(400, 'The selected file is not a valid PNG, JPG, WEBP, or GIF image.');
+          return;
+        }
+        try {
+          ensureMediaDir();
+          const mediaId = `img_${crypto.randomBytes(10).toString('hex')}${ext}`;
+          const targetPath = resolveInsideMedia(mediaId);
+          fs.writeFileSync(targetPath, buf);
+          const mediaPath = `/api/uploads/media/${mediaId}`;
+          const url = `${getRequestPublicOrigin(req)}${mediaPath}`;
+          res.json({
+            mediaId,
+            path: mediaPath,
+            url,
+            mimeType: ALLOWED_IMAGE_EXT_MIME[ext],
+            sizeBytes: totalBytes,
+          });
+          resolve();
+        } catch {
+          fail(500, 'Failed to store uploaded image.');
+        }
+      });
+      req.on('error', () => fail(500, 'Image upload interrupted.'));
+    });
+  });
+
+  // ---- Real Short Trailer Video Uploads (MP4, WebM, OGG — max 45 MB) ----
+  app.post('/api/uploads/trailer', rateLimit(15, 60_000), async (req, res) => {
+    const user = await verifyFirebaseIdToken(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in with a verified account to upload trailers.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({ error: 'Please verify your email address before uploading trailers.' });
+      return;
+    }
+    const rawName = String(req.headers['x-file-name'] || 'trailer.mp4');
+    const cleanName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'trailer.mp4';
+    const rawContentType = String(req.headers['content-type'] || '').toLowerCase();
+    let ext = path.extname(cleanName).toLowerCase();
+    if (!ALLOWED_VIDEO_EXT_MIME[ext]) {
+      if (rawContentType.includes('webm')) ext = '.webm';
+      else if (rawContentType.includes('ogg')) ext = '.ogg';
+      else if (rawContentType.includes('mp4')) ext = '.mp4';
+      else {
+        res.status(400).json({ error: 'Only MP4, WebM, M4V, or OGG video trailers are accepted.' });
+        return;
+      }
+    }
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (contentLength > MAX_TRAILER_UPLOAD_BYTES) {
+      res.status(413).json({ error: 'Short trailer must be 45 MB or smaller. Paste a YouTube link for longer trailers.' });
+      return;
+    }
+
+    ensureMediaDir();
+    const mediaId = `vid_${crypto.randomBytes(10).toString('hex')}${ext}`;
+    const targetPath = resolveInsideMedia(mediaId);
+    const writeStream = fs.createWriteStream(targetPath);
+    let totalBytes = 0;
+    let aborted = false;
+
+    await new Promise<void>((resolve) => {
+      const fail = (status: number, error: string) => {
+        if (aborted) return;
+        aborted = true;
+        writeStream.destroy();
+        fs.rm(targetPath, { force: true }, () => undefined);
+        if (!res.headersSent) res.status(status).json({ error });
+        resolve();
+      };
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_TRAILER_UPLOAD_BYTES) {
+          fail(413, 'Short trailer exceeded the 45 MB limit. Paste a YouTube link for longer trailers.');
+          req.destroy();
+          return;
+        }
+        if (!writeStream.write(chunk)) {
+          req.pause();
+          writeStream.once('drain', () => req.resume());
+        }
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        writeStream.end(() => {
+          if (totalBytes < 64) {
+            fail(400, 'Uploaded trailer was empty.');
+            return;
+          }
+          const mediaPath = `/api/uploads/media/${mediaId}`;
+          const url = `${getRequestPublicOrigin(req)}${mediaPath}`;
+          res.json({
+            mediaId,
+            path: mediaPath,
+            url,
+            mimeType: ALLOWED_VIDEO_EXT_MIME[ext],
+            sizeBytes: totalBytes,
+          });
+          resolve();
+        });
+      });
+      req.on('error', () => fail(500, 'Trailer upload interrupted.'));
+      writeStream.on('error', () => fail(507, 'Failed to save uploaded trailer.'));
+    });
+  });
+
+  // ---- Serve Uploaded Images & Trailers (with HTTP Range streaming for video) ----
+  app.get('/api/uploads/media/:fileName', (req, res) => {
+    const fileName = String(req.params.fileName || '');
+    if (!/^(img|vid)_[a-f0-9]{20}\.(png|jpg|jpeg|webp|gif|mp4|webm|ogg|m4v)$/i.test(fileName)) {
+      res.status(400).json({ error: 'Invalid media identifier.' });
+      return;
+    }
+    try {
+      ensureMediaDir();
+      const filePath = resolveInsideMedia(fileName);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Media file not found.' });
+        return;
+      }
+      const ext = path.extname(fileName).toLowerCase();
+      const mimeType = ALLOWED_IMAGE_EXT_MIME[ext] || ALLOWED_VIDEO_EXT_MIME[ext] || 'application/octet-stream';
+      const stat = fs.statSync(filePath);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+      if (ALLOWED_VIDEO_EXT_MIME[ext]) {
+        res.setHeader('Accept-Ranges', 'bytes');
+        const range = req.headers.range;
+        if (range) {
+          const match = /bytes=(\d+)-(\d*)/.exec(range);
+          if (match) {
+            const start = parseInt(match[1], 10);
+            const end = match[2] ? Math.min(parseInt(match[2], 10), stat.size - 1) : stat.size - 1;
+            if (start >= stat.size || start > end) {
+              res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+              return;
+            }
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            res.setHeader('Content-Type', mimeType);
+            fs.createReadStream(filePath, { start, end }).pipe(res);
+            return;
+          }
+        }
+      }
+
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Content-Length', String(stat.size));
+      fs.createReadStream(filePath).pipe(res);
+    } catch {
+      res.status(400).json({ error: 'Invalid media request.' });
+    }
+  });
+
+  // ---- Launcher-Only Download Tickets & Gated File Delivery ----
+  app.post('/api/games/:gameId/launcher-ticket', rateLimit(30, 60_000), async (req, res) => {
+    cleanupEphemeralMaps();
+    const auth = await authenticateWebOrLauncher(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Sign in with Google to launch or download games.' });
+      return;
+    }
+    const gameId = String(req.params.gameId || '');
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(gameId)) {
+      res.status(400).json({ error: 'Invalid game identifier.' });
+      return;
+    }
+    const ticket = `tkt_${crypto.randomBytes(18).toString('base64url')}`;
+    const expiresAt = Date.now() + 5 * 60_000;
+    downloadTickets.set(ticket, { gameId, uid: auth.uid, expiresAt, used: false });
+    res.json({
+      ticket,
+      gameId,
+      expiresAt: new Date(expiresAt).toISOString(),
+      deepLink: `exalt://install/${encodeURIComponent(gameId)}?ticket=${encodeURIComponent(ticket)}`,
+      launcherDownloadUrl: `/api/games/${encodeURIComponent(gameId)}/download?ticket=${encodeURIComponent(ticket)}`,
+    });
+  });
+
+  app.get('/api/games/:gameId/download', rateLimit(30, 60_000), (req, res) => {
+    cleanupEphemeralMaps();
+    const gameId = String(req.params.gameId || '');
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(gameId)) {
+      res.status(400).json({ error: 'Invalid game identifier.' });
+      return;
+    }
+    const ticketParam = String(req.query.ticket || '').trim();
+    const ticketEntry = ticketParam ? downloadTickets.get(ticketParam) : undefined;
+    if (!ticketEntry || ticketEntry.used || ticketEntry.gameId !== gameId || Date.now() > ticketEntry.expiresAt) {
+      res.status(403).json({
+        error: 'Games on EXALT can only be downloaded through the EXALT Desktop Launcher.',
+        launcherRequired: true,
+        mirrorsUrl: '/api/launcher/mirrors',
+      });
+      return;
+    }
+    ticketEntry.used = true;
+    downloadTickets.delete(ticketParam);
+
+    try {
+      ensureUploadsDir();
+      const metaPath = resolveInsideUploads(`${gameId}.meta.json`);
+      if (!fs.existsSync(metaPath)) {
+        res.status(404).json({ error: 'Build file not hosted directly on this server. Open it in EXALT Launcher using its verified mirror.' });
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { storedName: string; originalName: string; sha256: string };
+      const filePath = resolveInsideUploads(meta.storedName);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Uploaded package file is no longer available.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${path.basename(meta.originalName).replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+      res.setHeader('X-EXALT-SHA256', meta.sha256);
+      res.sendFile(filePath);
+    } catch {
+      res.status(400).json({ error: 'Invalid package request.' });
+    }
+  });
+
+  // Minimal zero-dependency ZIP builder for self-contained launcher downloads
+  function crc32(buf: Buffer): number {
+    let c = -1;
+    for (let i = 0; i < buf.length; i += 1) {
+      c ^= buf[i];
+      for (let k = 0; k < 8; k += 1) {
+        c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+      }
+    }
+    return (c ^ -1) >>> 0;
+  }
+
+  function collectFiles(rootDir: string, currentDir = rootDir): Array<{ rel: string; full: string }> {
+    const out: Array<{ rel: string; full: string }> = [];
+    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === 'target' || entry.name.startsWith('.')) continue;
+      const full = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...collectFiles(rootDir, full));
+      } else if (entry.isFile()) {
+        const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+        out.push({ rel, full });
+      }
+    }
+    return out;
+  }
+
+  function buildZipBuffer(files: Array<{ name: string; data: Buffer }>): Buffer {
+    const localParts: Buffer[] = [];
+    const centralParts: Buffer[] = [];
+    let offset = 0;
+
+    for (const file of files) {
+      const nameBuf = Buffer.from(file.name, 'utf8');
+      const crc = crc32(file.data);
+      const compressed = zlib.deflateRawSync(file.data, { level: 6 });
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0, 6);
+      localHeader.writeUInt16LE(8, 8); // deflate
+      localHeader.writeUInt16LE(0, 10);
+      localHeader.writeUInt16LE(0, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(compressed.length, 18);
+      localHeader.writeUInt32LE(file.data.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localParts.push(localHeader, nameBuf, compressed);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(20, 4);
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0, 8);
+      centralHeader.writeUInt16LE(8, 10);
+      centralHeader.writeUInt16LE(0, 12);
+      centralHeader.writeUInt16LE(0, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(compressed.length, 20);
+      centralHeader.writeUInt32LE(file.data.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE(0, 38);
+      centralHeader.writeUInt32LE(offset, 42);
+
+      centralParts.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + compressed.length;
+    }
+
+    const centralBuf = Buffer.concat(centralParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(centralBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localParts, centralBuf, eocd]);
+  }
+
+  // CORS-safe status check so the frontend knows if a compiled standalone .exe is ready
+  app.get('/api/launcher/status', rateLimit(40, 60_000), (_req, res) => {
+    const localExe = path.resolve(__dirname, 'launcher', 'dist', 'EXALT-Setup.exe');
+    if (fs.existsSync(localExe)) {
+      res.json({ exeAvailable: true, mode: 'local' });
+      return;
+    }
+    const externalExe = (process.env.WINDOWS_INSTALLER_URL || '').trim();
+    if (externalExe.startsWith('https://')) {
+      res.json({ exeAvailable: true, mode: 'external' });
+      return;
+    }
+    res.json({ exeAvailable: false, mode: 'unbuilt' });
+  });
+
+  // Working launcher download mirrors list (all mirrors stay active & verified)
+  app.get('/api/launcher/mirrors', rateLimit(40, 60_000), (_req, res) => {
+    const localExe = path.resolve(__dirname, 'launcher', 'dist', 'EXALT-Setup.exe');
+    const externalExe = (process.env.WINDOWS_INSTALLER_URL || '').trim();
+    const hasExe = fs.existsSync(localExe) || externalExe.startsWith('https://');
+    const mirrors: LauncherMirror[] = [
+      {
+        id: 'exe-primary',
+        name: 'Windows Installer (.exe)',
+        kind: 'exe',
+        url: hasExe ? '/api/launcher/download' : '/api/launcher/download-bundle',
+        available: hasExe,
+        description: hasExe
+          ? 'Direct compiled Windows desktop installer (NSIS setup).'
+          : 'Pre-compiled .exe pending GitHub Actions release. Use the Full Windows Package (.zip) or Live Preview mirror below right now.',
+        sizeHint: hasExe ? '~14 MB' : 'Pending CI build',
+      },
+      {
+        id: 'zip-bundle',
+        name: 'Full Windows Launcher Package (.zip)',
+        kind: 'zip',
+        url: '/api/launcher/download-bundle',
+        available: fs.existsSync(path.resolve(__dirname, 'launcher')),
+        description: 'Complete self-contained launcher UI, Tauri Rust source, icons, and one-click BUILD_WINDOWS_EXE.bat.',
+        sizeHint: '~2 MB',
+      },
+      {
+        id: 'bat-builder',
+        name: 'One-Click Windows Builder (.bat)',
+        kind: 'script',
+        url: '/api/launcher/build-script',
+        available: fs.existsSync(path.resolve(__dirname, 'launcher', 'BUILD_WINDOWS_EXE.bat')),
+        description: 'Automated Windows script that builds EXALT.exe & .msi locally with one double-click.',
+        sizeHint: '< 10 KB',
+      },
+      {
+        id: 'web-preview',
+        name: 'Instant Launcher App (Browser Mirror)',
+        kind: 'preview',
+        url: '/launcher-preview/',
+        available: fs.existsSync(path.resolve(__dirname, 'launcher', 'ui', 'index.html')),
+        description: 'Open the full EXALT Launcher immediately in your browser with Google Sign-In & account library sync.',
+        sizeHint: 'Instant',
+      },
+    ];
+    res.json({ mirrors });
+  });
+
+  // Live launcher UI preview mirror (never exposes any Firebase secrets)
+  const launcherUiDir = path.resolve(__dirname, 'launcher', 'ui');
+  if (fs.existsSync(launcherUiDir)) {
+    app.use('/launcher-preview', express.static(launcherUiDir));
+  }
+
+  // Direct standalone .exe endpoint (serves local exe, or redirects to admin GitHub Release link / WINDOWS_INSTALLER_URL)
+  app.get('/api/launcher/download', rateLimit(20, 60_000), async (_req, res) => {
+    const localExe = path.resolve(__dirname, 'launcher', 'dist', 'EXALT-Setup.exe');
+    if (fs.existsSync(localExe)) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', 'attachment; filename="EXALT-Setup.exe"');
+      res.sendFile(localExe);
+      return;
+    }
+
+    const cfg = getServerFirebaseConfig();
+    if (cfg) {
+      try {
+        const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents/platformSettings/launcher`;
+        const resp = await fetch(endpoint);
+        if (resp.ok) {
+          const docData = (await resp.json()) as { fields?: Record<string, { stringValue?: string }> };
+          const url = String(docData?.fields?.installerUrl?.stringValue || '').trim();
+          if (url.startsWith('https://')) {
+            res.redirect(302, url);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to env var fallback
+      }
+    }
+
+    const externalExe = (process.env.WINDOWS_INSTALLER_URL || '').trim();
+    if (externalExe.startsWith('https://')) {
+      res.redirect(302, externalExe);
+      return;
+    }
+
+    res.status(404).json({
+      available: false,
+      message: 'No GitHub Release launcher setup link has been published yet. Set it in Admin Console.',
+    });
+  });
+
+  // Self-contained Windows launcher ZIP containing UI, artwork, Rust backend, icons, and one-click builder
+  app.get('/api/launcher/download-bundle', rateLimit(12, 60_000), (_req, res) => {
+    const launcherDir = path.resolve(__dirname, 'launcher');
+    if (!fs.existsSync(launcherDir)) {
+      res.status(404).send('Launcher package not found.');
+      return;
+    }
+    const entries = collectFiles(launcherDir).map(({ rel, full }) => ({
+      name: `EXALT-Launcher/launcher/${rel}`,
+      data: rel.endsWith('.bat')
+        ? Buffer.from(fs.readFileSync(full, 'utf8').replace(/\r?\n/g, '\r\n'), 'utf8')
+        : fs.readFileSync(full),
+    }));
+    const readme = [
+      'EXALT Steam-Style Windows Desktop Launcher',
+      '=============================================',
+      '',
+      '1. Extract this entire ZIP folder.',
+      '2. Open EXALT-Launcher\\launcher\\',
+      '3. Double-click BUILD_WINDOWS_EXE.bat',
+      '   - Automatically checks/installs Node.js, Rust, and Microsoft C++ Build Tools if missing.',
+      '   - Compiles your native Windows installer (.exe and .msi).',
+      '   - Opens the output folder automatically when done.',
+      '',
+      'To preview the Steam-style launcher UI immediately without compiling, open:',
+      'EXALT-Launcher\\launcher\\ui\\index.html in Edge or Chrome.',
+      '',
+    ].join('\r\n');
+    entries.unshift({ name: 'EXALT-Launcher/README.txt', data: Buffer.from(readme, 'utf8') });
+
+    const zipBuf = buildZipBuffer(entries);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="EXALT-Windows-Launcher.zip"');
+    res.setHeader('Content-Length', String(zipBuf.length));
+    res.send(zipBuf);
+  });
+
+  // Downloadable Windows one-click build script (single source of truth from launcher/BUILD_WINDOWS_EXE.bat)
+  app.get('/api/launcher/build-script', rateLimit(30, 60_000), (_req, res) => {
+    const batPath = path.resolve(__dirname, 'launcher', 'BUILD_WINDOWS_EXE.bat');
+    let script = '';
+    try {
+      script = fs.readFileSync(batPath, 'utf8').replace(/\r?\n/g, '\r\n');
+    } catch {
+      res.status(404).send('Builder script not found.');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="BUILD_EXALT_WINDOWS_EXE.bat"');
+    res.send(script);
+  });
+
+  // Downloadable standalone PowerShell installer helper for Windows users (downloads verified direct game zip, checks SHA-256, extracts, creates desktop shortcut)
+  app.get('/api/launcher/windows-helper', rateLimit(30, 60_000), (req, res) => {
+    const title = String(req.query.title || 'EXALT Game').replace(/[^\w\s-]/g, '').slice(0, 64) || 'EXALT Game';
+    const rawUrl = String(req.query.url || '');
+    const sha256 = String(req.query.sha256 || '').replace(/[^a-fA-F0-9]/g, '').slice(0, 64).toLowerCase();
+    const safeUrl = rawUrl.startsWith('https://') ? rawUrl : '';
+
+    const ps = [
+      `# EXALT Windows Direct Installer for: ${title}`,
+      `$ErrorActionPreference = "Stop"`,
+      `$GameTitle = "${title}"`,
+      `$DownloadUrl = "${safeUrl.replace(/"/g, '')}"`,
+      `$ExpectedSha256 = "${sha256}"`,
+      `$InstallRoot = Join-Path $env:LOCALAPPDATA "EXALT\\Games\\$($GameTitle -replace '[^a-zA-Z0-9_-]','_')"`,
+      `if (-not $DownloadUrl) { Write-Error "No verified HTTPS download URL was provided."; exit 1 }`,
+      `New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null`,
+      `$ZipPath = Join-Path $InstallRoot "package.zip"`,
+      `Write-Host "Downloading $GameTitle directly from verified source..."`,
+      `Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing`,
+      `if ($ExpectedSha256.Length -eq 64) {`,
+      `  $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()`,
+      `  if ($Actual -ne $ExpectedSha256) {`,
+      `    Remove-Item $ZipPath -Force`,
+      `    Write-Error "SHA-256 mismatch! File deleted for safety. Expected: $ExpectedSha256 Got: $Actual"`,
+      `    exit 1`,
+      `  }`,
+      `  Write-Host "SHA-256 integrity verified."`,
+      `}`,
+      `Write-Host "Extracting to $InstallRoot..."`,
+      `Expand-Archive -Path $ZipPath -DestinationPath $InstallRoot -Force`,
+      `Remove-Item $ZipPath -Force`,
+      `Write-Host "Installed! Launch folder: $InstallRoot"`,
+      `Start-Process explorer.exe $InstallRoot`,
+      '',
+    ].join('\r\n');
+
+    const safeFile = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'exalt-game';
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="install-${safeFile}.ps1"`);
+    res.send(ps);
+  });
+
+  // Guarantee all /api/* routes always return JSON (never Vite/SPA index.html)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      console.error('API error:', err);
+      res.status(500).json({ error: err?.message || 'Internal server error.' });
+      return;
+    }
+    next(err);
+  });
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`EXALT server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start EXALT server:', err);
+  process.exit(1);
+});

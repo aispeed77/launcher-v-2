@@ -1,0 +1,25 @@
+[package]
+name = "exalt-launcher"
+version = "0.5.0"
+description = "EXALT universal Windows desktop game launcher"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = "1"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["stream", "rustls-tls", "json"] }
+futures-util = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+keyring = { version = "3", features = ["windows-native"] }
+url = "2"
+zip = "2"
+sysinfo = "0.31"
+rfd = "0.15"

@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EXALT Launcher</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="steam-shell">
+      <!-- Steam-Style Top Navigation Bar -->
+      <header class="steam-topbar">
+        <div class="topbar-left">
+          <div class="brand-lockup" id="brand-home">
+            <img src="icon.png" alt="EXALT" class="brand-ico" />
+            <span class="brand-word">EXALT</span>
+          </div>
+
+          <div class="hist-nav">
+            <button id="btn-back" class="nav-arrow" title="Back" aria-label="Back">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <button id="btn-fwd" class="nav-arrow" title="Forward" aria-label="Forward">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+
+          <nav class="primary-tabs" aria-label="Main navigation">
+            <button class="ptab" data-tab="store">STORE</button>
+            <button class="ptab active" data-tab="library">LIBRARY</button>
+            <button class="ptab" data-tab="community">COMMUNITY</button>
+            <button class="ptab" data-tab="friends">FRIENDS</button>
+            <button class="ptab" data-tab="downloads">
+              <span>DOWNLOADS</span>
+              <span id="nav-dl-badge" class="tab-badge hidden">0</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="notif-wrap">
+            <button id="btn-notifs" class="util-btn" title="Notifications" aria-label="Notifications">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              <span id="notif-badge" class="notif-badge hidden">0</span>
+            </button>
+            <div id="notif-popover" class="notif-popover hidden">
+              <div class="notif-head">
+                <strong>Notifications</strong>
+                <button id="btn-refresh-notifs" class="mini-btn">Refresh</button>
+              </div>
+              <div id="notif-list" class="notif-list"></div>
+            </div>
+          </div>
+
+          <button id="btn-open-settings" class="util-btn" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.68.26 1.51.8 1.51 1z"/></svg>
+          </button>
+
+          <div class="account-wrap">
+            <button id="btn-account-chip" class="account-pill" aria-haspopup="true" aria-expanded="false">
+              <span id="acc-avatar" class="acc-avatar">G</span>
+              <span class="acc-info">
+                <strong id="acc-name">Sign in</strong>
+                <span id="acc-status" class="acc-sub">Google Account</span>
+              </span>
+            </button>
+            <div id="account-menu" class="account-menu hidden" aria-label="Account menu">
+              <div id="account-menu-identity" class="account-menu-identity hidden">
+                <strong id="account-menu-name"></strong>
+                <span id="account-menu-email"></span>
+              </div>
+              <button id="account-menu-profile" class="account-menu-item hidden">Account settings</button>
+              <button id="account-menu-switch" class="account-menu-item hidden">Switch Google account</button>
+              <button id="account-menu-signout" class="account-menu-item danger hidden">Sign out</button>
+              <button id="account-menu-signin" class="account-menu-item">Continue with Google</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Workspace Views -->
+      <main class="steam-workspace">
+        <!-- HOME (hidden tab reachable via brand click) -->
+        <section id="view-home" class="view">
+          <div class="page-scroll" id="home-content"></div>
+        </section>
+
+        <!-- STORE -->
+        <section id="view-store" class="view">
+          <div class="page-scroll">
+            <div id="store-hero" class="hero-card"></div>
+            <div class="toolbar">
+              <div class="filter-pills">
+                <button class="pill active" data-sfilter="all">All Releases</button>
+                <button class="pill" data-sfilter="african">African Studios</button>
+                <button class="pill" data-sfilter="international">Global</button>
+                <button class="pill" data-sfilter="free">Free</button>
+                <button class="pill" data-sfilter="paid">Paid</button>
+              </div>
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+                <input id="store-search" type="text" placeholder="Search the store..." />
+              </div>
+            </div>
+            <div id="store-grid" class="art-grid"></div>
+          </div>
+        </section>
+
+        <!-- LIBRARY (Classic Steam Split Layout) -->
+        <section id="view-library" class="view active">
+          <div class="library-split">
+            <aside class="lib-sidebar">
+              <div class="lib-sidebar-top">
+                <button id="btn-lib-home" class="lib-home-btn">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                  <span>Home</span>
+                </button>
+                <button id="btn-view-mode" class="mini-btn" title="Toggle grid/list">List</button>
+              </div>
+
+              <div class="lib-controls">
+                <div class="search-box compact">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+                  <input id="lib-search" type="text" placeholder="Search by name" />
+                </div>
+                <div class="filter-pills compact">
+                  <button class="pill active" data-lfilter="all">All</button>
+                  <button class="pill" data-lfilter="installed">Ready</button>
+                  <button class="pill" data-lfilter="favorites">Fav</button>
+                </div>
+                <select id="lib-category" class="mini-select" aria-label="Category filter">
+                  <option value="all">All Collections</option>
+                </select>
+              </div>
+
+              <div id="lib-list" class="lib-list"></div>
+
+              <div class="lib-sidebar-foot">
+                <button id="btn-rail-add" class="btn-add-subtle">
+                  <span>+ Add a Game</span>
+                </button>
+              </div>
+            </aside>
+
+            <div id="lib-stage" class="lib-stage"></div>
+          </div>
+        </section>
+
+        <!-- DOWNLOADS -->
+        <section id="view-downloads" class="view">
+          <div class="page-scroll">
+            <div class="dl-head-card">
+              <div class="dl-metrics">
+                <div><span class="micro">Network Status</span><strong id="dl-status">Idle</strong></div>
+                <div><span class="micro">Current Speed</span><strong id="dl-speed" class="mono lime">0.0 MB/s</strong></div>
+                <div><span class="micro">Storage Free</span><strong id="dl-disk" class="mono">—</strong></div>
+              </div>
+              <div class="dl-graph">
+                <svg viewBox="0 0 360 66" preserveAspectRatio="none">
+                  <defs>
+                    <linearGradient id="dlGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stop-color="#B8FF2C" stop-opacity="0.34"/>
+                      <stop offset="100%" stop-color="#B8FF2C" stop-opacity="0.0"/>
+                    </linearGradient>
+                  </defs>
+                  <polyline id="spark-fill" fill="url(#dlGrad)" points="0,66 360,66"></polyline>
+                  <polyline id="spark-line" fill="none" stroke="#B8FF2C" stroke-width="2" points="0,62 360,62"></polyline>
+                </svg>
+              </div>
+            </div>
+            <div class="section-label">Download Queue</div>
+            <div id="downloads-list" class="stack-list"></div>
+          </div>
+        </section>
+
+        <!-- COMMUNITY -->
+        <section id="view-community" class="view">
+          <div class="page-scroll">
+            <div class="toolbar">
+              <div>
+                <h2 class="view-heading">Community &amp; News</h2>
+                <p class="muted">Africa Gaming Wire, studio spotlights, and community discussions.</p>
+              </div>
+              <div class="row-gap">
+                <button id="btn-refresh-news" class="btn-ghost-sm">Refresh News</button>
+                <a id="btn-open-web-community" class="btn-lime-sm" href="#" target="_blank" rel="noopener noreferrer">Open Social Hub</a>
+              </div>
+            </div>
+            <div id="africa-news-slider" class="news-slider-wrap"></div>
+            <div id="africa-news-list" class="art-grid" style="margin-bottom:26px;"></div>
+            <div class="section-label">Studio Hubs</div>
+            <div id="community-feed" class="art-grid"></div>
+          </div>
+        </section>
+
+        <!-- FRIENDS -->
+        <section id="view-friends" class="view">
+          <div class="page-scroll" id="friends-content"></div>
+        </section>
+
+        <!-- PROFILE -->
+        <section id="view-profile" class="view">
+          <div class="page-scroll" id="profile-content"></div>
+        </section>
+
+        <!-- SETTINGS (NO Discord App ID input — hardcoded!) -->
+        <section id="view-settings" class="view">
+          <div class="page-scroll settings-wrap">
+            <h2 class="view-heading">Settings</h2>
+            <p class="muted" style="margin-bottom:16px;">Account sync, storage paths, download speed limits, and Rich Presence.</p>
+
+            <div class="settings-card">
+              <div class="settings-card-head">
+                <div>
+                  <h3>EXALT Account</h3>
+                  <p class="muted">Sign in with Google to sync your library, friends, wishlist, gifts, and notifications.</p>
+                </div>
+                <span id="settings-auth-badge" class="status-tag">Signed out</span>
+              </div>
+              <div class="row-gap">
+                <button id="btn-open-auth" class="btn-lime">Sign in with Google</button>
+                <button id="btn-sync-cloud" class="btn-ghost">Sync Library</button>
+                <button id="btn-logout" class="btn-danger hidden">Sign out</button>
+              </div>
+            </div>
+
+            <div class="settings-card">
+              <div class="settings-card-head">
+                <div>
+                  <h3>Discord Rich Presence</h3>
+                  <p class="muted">Automatically display the game you&apos;re playing on your Discord profile.</p>
+                </div>
+                <span class="status-tag ok">Built-in</span>
+              </div>
+              <label class="chk"><input id="set-discord-enabled" type="checkbox" checked /> Enable Discord Rich Presence</label>
+              <div class="field">
+                <label for="set-discord-state">Idle status text</label>
+                <input id="set-discord-state" type="text" placeholder="Browsing EXALT" value="Browsing EXALT" />
+              </div>
+              <div class="row-gap">
+                <button id="btn-test-discord" class="btn-ghost">Update Presence</button>
+                <span id="discord-status" class="hint">Connected automatically when Discord Desktop is open.</span>
+              </div>
+            </div>
+
+            <div class="settings-card">
+              <h3>Downloads &amp; Storage</h3>
+              <div class="field">
+                <label for="set-dir">Default game install folder</label>
+                <div class="row-gap">
+                  <input id="set-dir" type="text" class="mono" value="C:\EXALT\Games" />
+                  <button id="btn-pick-default-dir" class="btn-ghost">Browse</button>
+                  <button id="btn-check-disk" class="btn-ghost">Check Disk</button>
+                </div>
+                <span id="set-disk-info" class="hint">Inspect free space on your selected drive.</span>
+              </div>
+              <div class="field-2">
+                <div class="field">
+                  <label for="set-limit">Bandwidth limit</label>
+                  <select id="set-limit">
+                    <option value="unlimited">No limit</option>
+                    <option value="50">50 MB/s</option>
+                    <option value="20">20 MB/s</option>
+                    <option value="10">10 MB/s</option>
+                    <option value="5">5 MB/s</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="set-lang">Language</label>
+                  <select id="set-lang">
+                    <option value="en">English</option>
+                    <option value="sw">Swahili</option>
+                    <option value="fr">French</option>
+                    <option value="pt">Portuguese</option>
+                  </select>
+                </div>
+              </div>
+              <label class="chk"><input id="set-auto-update" type="checkbox" checked /> Automatically check for game updates</label>
+              <label class="chk"><input id="set-startup" type="checkbox" /> Run EXALT when Windows starts</label>
+              <label class="chk"><input id="set-notifs" type="checkbox" checked /> Show desktop notifications when installs finish</label>
+              <div class="row-gap">
+                <button id="btn-save-settings" class="btn-lime">Save Settings</button>
+                <span id="settings-msg" class="hint lime"></span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Steam-Style Slim Footer Bar -->
+      <footer class="steam-footer">
+        <button id="btn-top-add" class="footer-btn">
+          <span class="plus-ico">+</span>
+          <span>ADD A GAME</span>
+        </button>
+
+        <button id="bar-dl-btn" class="footer-dl-btn">
+          <span id="bar-dot" class="dot"></span>
+          <span id="bar-dl-text">Manage Downloads</span>
+        </button>
+
+        <div class="footer-right">
+          <span id="disk-badge" class="mono dim">Checking storage...</span>
+          <button id="btn-footer-friends" class="footer-btn">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+            <span>FRIENDS</span>
+          </button>
+        </div>
+      </footer>
+    </div>
+
+    <!-- ADD GAME MODAL -->
+    <div id="add-modal" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3>Add a Game to Your Library</h3>
+          <button id="btn-close-add" class="util-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="modal-tabs">
+          <button class="mtab active" data-mtab="manual">Add Non-EXALT Game</button>
+          <button class="mtab" data-mtab="scan">Import from Steam / Epic / GOG</button>
+        </div>
+        <div class="modal-body">
+          <div id="mtab-manual">
+            <div class="field-2">
+              <div class="field">
+                <label for="ag-title">Game name *</label>
+                <input id="ag-title" type="text" placeholder="e.g. Cyberpunk 2077" />
+              </div>
+              <div class="field">
+                <label for="ag-source">Source</label>
+                <select id="ag-source">
+                  <option value="local">Local PC Game</option>
+                  <option value="portable">Portable / DRM-Free</option>
+                  <option value="external">External Build</option>
+                  <option value="emulator">Emulator / App</option>
+                  <option value="steam">Steam</option>
+                  <option value="epic">Epic Games</option>
+                  <option value="gog">GOG</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="ag-exe">Executable path (.exe) *</label>
+              <div class="row-gap">
+                <input id="ag-exe" type="text" class="mono" placeholder="C:\Games\MyGame\Game.exe" />
+                <button id="btn-browse-exe" class="btn-ghost">Browse</button>
+                <button id="btn-browse-folder" class="btn-ghost">Scan Folder</button>
+              </div>
+            </div>
+            <div class="field-2">
+              <div class="field">
+                <label for="ag-dir">Install folder</label>
+                <input id="ag-dir" type="text" class="mono" placeholder="Auto-filled" />
+              </div>
+              <div class="field">
+                <label for="ag-args">Launch options</label>
+                <input id="ag-args" type="text" class="mono" placeholder="-windowed -novid" />
+              </div>
+            </div>
+            <div class="field-2">
+              <div class="field">
+                <label for="ag-cat">Collection</label>
+                <input id="ag-cat" type="text" placeholder="Action, Favorites, Indie..." />
+              </div>
+              <div class="field">
+                <label for="ag-cover">Cover artwork URL (optional)</label>
+                <input id="ag-cover" type="url" placeholder="https://..." />
+              </div>
+            </div>
+            <div class="field">
+              <label for="ag-desc">Notes</label>
+              <input id="ag-desc" type="text" placeholder="Optional game description" />
+            </div>
+            <div class="modal-actions">
+              <button id="btn-cancel-add" class="btn-ghost">Cancel</button>
+              <button id="btn-confirm-add" class="btn-lime">Add to Library</button>
+            </div>
+          </div>
+
+          <div id="mtab-scan" class="hidden">
+            <p class="muted" style="margin-bottom:14px;">
+              Automatically detect installed games from Steam, Epic Games, GOG, and <code>C:\Games</code>.
+            </p>
+            <button id="btn-run-scan" class="btn-lime" style="margin-bottom:14px;">Scan PC for Installed Games</button>
+            <div id="scan-results" class="stack-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- GAME PROPERTIES MODAL -->
+    <div id="props-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="props-title">Properties</h3>
+          <button id="btn-close-props" class="util-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field"><label for="pr-name">Display name</label><input id="pr-name" type="text" /></div>
+          <div class="field-2">
+            <div class="field"><label for="pr-cat">Collection</label><input id="pr-cat" type="text" /></div>
+            <div class="field"><label for="pr-cover">Cover image URL</label><input id="pr-cover" type="url" /></div>
+          </div>
+          <div class="field">
+            <label for="pr-exe">Executable path</label>
+            <div class="row-gap">
+              <input id="pr-exe" type="text" class="mono" />
+              <button id="btn-prop-locate" class="btn-ghost">Locate</button>
+            </div>
+          </div>
+          <div class="field-2">
+            <div class="field"><label for="pr-args">Launch options</label><input id="pr-args" type="text" class="mono" /></div>
+            <div class="field"><label for="pr-url">Build URL</label><input id="pr-url" type="url" /></div>
+          </div>
+          <div class="field"><label for="pr-sha">SHA-256 (optional)</label><input id="pr-sha" type="text" class="mono" /></div>
+          <div class="field"><label for="pr-desc">Notes</label><input id="pr-desc" type="text" /></div>
+          <div class="modal-actions">
+            <button id="btn-cancel-props" class="btn-ghost">Cancel</button>
+            <button id="btn-save-props" class="btn-lime">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEAM-STYLE GOOGLE SIGN-IN DIALOG -->
+    <div id="auth-modal" class="modal-backdrop hidden">
+      <div class="modal-card auth-card">
+        <div class="modal-head">
+          <div class="auth-brand-row">
+            <img src="icon.png" alt="EXALT" class="brand-ico" />
+            <h3>Sign in to EXALT</h3>
+          </div>
+          <button id="btn-close-auth" class="util-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div id="pair-start-box" class="auth-hero">
+            <p class="auth-lead">Access your cloud library, downloads, friends, wishlists, family sharing, and gifts.</p>
+            <button id="btn-start-google-pair" class="btn-google">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path fill="#4285F4" d="M23.5 12.3c0-.8-.1-1.6-.2-2.4H12v4.5h6.5c-.3 1.5-1.1 2.7-2.4 3.6v3h3.9c2.3-2.1 3.5-5.2 3.5-8.7z"/>
+                <path fill="#34A853" d="M12 24c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.2 0-5.8-2.1-6.8-5H1.2v3.1C3.2 21.4 7.3 24 12 24z"/>
+                <path fill="#FBBC05" d="M5.2 14.3c-.2-.7-.4-1.5-.4-2.3s.1-1.6.4-2.3V6.6H1.2C.4 8.2 0 10.1 0 12s.4 3.8 1.2 5.4l4-3.1z"/>
+                <path fill="#EA4335" d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4C17.9 1.2 15.2 0 12 0 7.3 0 3.2 2.6 1.2 6.6l4 3.1c1-2.9 3.6-4.9 6.8-4.9z"/>
+              </svg>
+              <span>Continue with Google</span>
+            </button>
+          </div>
+
+          <div id="pair-code-box" class="pair-box hidden">
+            <span class="micro">Verification Code</span>
+            <div id="pair-code-value" class="pair-code mono">--------</div>
+            <p class="hint">Finish signing in with Google in your browser — this launcher will log in automatically.</p>
+            <input id="pair-verify-url" type="text" readonly class="mono pair-url" />
+            <div class="row-gap" style="justify-content:center;margin-top:10px;">
+              <button id="btn-copy-pair-url" class="btn-ghost-sm">Copy Link</button>
+              <button id="btn-open-pair-url" class="btn-lime-sm">Open Browser</button>
+            </div>
+          </div>
+
+          <p id="auth-msg" class="auth-status-msg"></p>
+          <div class="modal-actions">
+            <button id="btn-cancel-auth" class="btn-ghost">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "exalt-launcher",
+  "private": true,
+  "version": "0.4.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:windows": "tauri build --target x86_64-pc-windows-msvc"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

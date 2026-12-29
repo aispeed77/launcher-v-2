@@ -1,0 +1,1164 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'aispeed907@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isApprovedDeveloper() {
+      return isVerified() && (
+        isAdmin() || (
+          exists(/databases/$(database)/documents/developers/$('dev_' + request.auth.uid)) &&
+          get(/databases/$(database)/documents/developers/$('dev_' + request.auth.uid)).data.status == 'approved'
+        )
+      );
+    }
+
+    function isValidSystemSpecs(s) {
+      return s is map
+        && s.keys().hasOnly(['os', 'cpu', 'ram', 'gpu', 'storage'])
+        && (!('os' in s) || (s.os is string && s.os.size() <= 100))
+        && (!('cpu' in s) || (s.cpu is string && s.cpu.size() <= 120))
+        && (!('ram' in s) || (s.ram is string && s.ram.size() <= 60))
+        && (!('gpu' in s) || (s.gpu is string && s.gpu.size() <= 120))
+        && (!('storage' in s) || (s.storage is string && s.storage.size() <= 60));
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['uid', 'displayName', 'handle', 'region', 'visibility', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'displayName', 'handle', 'avatarUrl', 'bio', 'region', 'visibility', 'createdAt', 'updatedAt'])
+        && d.uid is string && d.uid == request.auth.uid && isValidId(d.uid)
+        && d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 60
+        && d.handle is string && d.handle.size() >= 2 && d.handle.size() <= 32 && d.handle.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('avatarUrl' in d) || (d.avatarUrl is string && d.avatarUrl.size() <= 500))
+        && (!('bio' in d) || (d.bio is string && d.bio.size() <= 400))
+        && d.region in ['GLOBAL', 'KE', 'NG', 'ZA', 'GH', 'EU']
+        && d.visibility in ['public', 'friends', 'private']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(d, uid) {
+      return d.keys().hasAll(['uid', 'email', 'preferredCurrency', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'preferredCurrency', 'updatedAt'])
+        && d.uid is string && d.uid == uid && isValidId(d.uid)
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 180
+        && d.preferredCurrency in ['USD', 'KES', 'NGN', 'ZAR', 'EUR']
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidDeveloper(d) {
+      return d.keys().hasAll(['ownerUid', 'studioName', 'country', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['ownerUid', 'studioName', 'country', 'website', 'bio', 'status', 'createdAt', 'updatedAt'])
+        && d.ownerUid is string && isValidId(d.ownerUid)
+        && d.studioName is string && d.studioName.size() >= 2 && d.studioName.size() <= 80
+        && d.country is string && d.country.size() >= 2 && d.country.size() <= 60
+        && (!('website' in d) || (d.website is string && d.website.size() <= 300))
+        && (!('bio' in d) || (d.bio is string && d.bio.size() <= 600))
+        && d.status in ['pending', 'approved', 'rejected']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidGame(d) {
+      return d.keys().hasAll([
+          'developerUid', 'developerName', 'title', 'slug', 'summary', 'description',
+          'genre', 'isAfrican', 'distributionType', 'priceUsd', 'discountPercent',
+          'version', 'downloadMethod', 'isDirectPackage', 'approvalStatus', 'featured',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'developerUid', 'developerName', 'publisherName', 'title', 'slug', 'summary', 'description',
+          'releaseKind', 'fileFormat', 'genre', 'regionOrigin', 'isAfrican', 'distributionType', 'priceUsd', 'discountPercent',
+          'coverImage', 'bannerImage', 'logoUrl', 'trailerUrl', 'supportedOs', 'minSpecs', 'recSpecs', 'version', 'downloadMethod',
+          'downloadUrl', 'downloadHost', 'checksumSha256', 'fileSizeMb', 'isDirectPackage', 'launcherOnly',
+          'approvalStatus', 'featured', 'releaseDate', 'createdAt', 'updatedAt'
+        ])
+        && d.developerUid is string && isValidId(d.developerUid)
+        && d.developerName is string && d.developerName.size() >= 2 && d.developerName.size() <= 80
+        && (!('publisherName' in d) || (d.publisherName is string && d.publisherName.size() <= 80))
+        && d.title is string && d.title.size() >= 2 && d.title.size() <= 100
+        && d.slug is string && d.slug.size() >= 2 && d.slug.size() <= 100 && d.slug.matches('^[a-z0-9\\-]+$')
+        && d.summary is string && d.summary.size() >= 10 && d.summary.size() <= 260
+        && d.description is string && d.description.size() >= 20 && d.description.size() <= 3000
+        && (!('releaseKind' in d) || d.releaseKind in ['game', 'app'])
+        && (!('fileFormat' in d) || (d.fileFormat is string && d.fileFormat.size() <= 16))
+        && d.genre in ['Action', 'Racing', 'RPG', 'Strategy', 'Stealth', 'Shooter', 'Adventure', 'Indie', 'App', 'Tools']
+        && (!('regionOrigin' in d) || (d.regionOrigin is string && d.regionOrigin.size() <= 60))
+        && d.isAfrican is bool
+        && d.distributionType in ['free', 'paid', 'demo', 'early_access', 'free_weekend']
+        && d.priceUsd is number && d.priceUsd >= 0 && d.priceUsd <= 299.99
+        && d.discountPercent is number && d.discountPercent >= 0 && d.discountPercent <= 100
+        && (!('coverImage' in d) || (d.coverImage is string && d.coverImage.size() <= 500))
+        && (!('bannerImage' in d) || (d.bannerImage is string && d.bannerImage.size() <= 500))
+        && (!('logoUrl' in d) || (d.logoUrl is string && d.logoUrl.size() <= 500))
+        && (!('trailerUrl' in d) || (d.trailerUrl is string && d.trailerUrl.size() <= 500))
+        && (!('supportedOs' in d) || (d.supportedOs is list && d.supportedOs.size() <= 4 && (d.supportedOs.size() == 0 || d.supportedOs[0] is string)))
+        && (!('minSpecs' in d) || isValidSystemSpecs(d.minSpecs))
+        && (!('recSpecs' in d) || isValidSystemSpecs(d.recSpecs))
+        && d.version is string && d.version.size() >= 1 && d.version.size() <= 32
+        && d.downloadMethod in ['upload', 'external']
+        && (!('downloadUrl' in d) || (d.downloadUrl is string && d.downloadUrl.size() <= 600))
+        && (!('downloadHost' in d) || (d.downloadHost is string && d.downloadHost.size() <= 120))
+        && (!('checksumSha256' in d) || (d.checksumSha256 is string && d.checksumSha256.size() <= 64))
+        && (!('fileSizeMb' in d) || (d.fileSizeMb is number && d.fileSizeMb >= 0 && d.fileSizeMb <= 500000))
+        && (d.downloadMethod != 'upload' || !('fileSizeMb' in d) || d.fileSizeMb <= 4096)
+        && d.isDirectPackage is bool
+        && (!('launcherOnly' in d) || d.launcherOnly is bool)
+        && d.approvalStatus in ['pending', 'approved', 'rejected', 'suspended']
+        && d.featured is bool
+        && (!('releaseDate' in d) || (d.releaseDate is string && d.releaseDate.size() <= 32))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidReview(d) {
+      return d.keys().hasAll(['gameId', 'authorUid', 'authorName', 'rating', 'recommended', 'title', 'body', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['gameId', 'authorUid', 'authorName', 'rating', 'recommended', 'title', 'body', 'createdAt', 'updatedAt'])
+        && d.gameId is string && isValidId(d.gameId)
+        && d.authorUid is string && isValidId(d.authorUid)
+        && d.authorName is string && d.authorName.size() >= 1 && d.authorName.size() <= 60
+        && d.rating is number && d.rating >= 1 && d.rating <= 5
+        && d.recommended is bool
+        && d.title is string && d.title.size() >= 2 && d.title.size() <= 120
+        && d.body is string && d.body.size() >= 5 && d.body.size() <= 2000
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidCommunityPost(d) {
+      return d.keys().hasAll(['gameId', 'authorUid', 'authorName', 'category', 'title', 'body', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['gameId', 'authorUid', 'authorName', 'category', 'title', 'body', 'createdAt', 'updatedAt'])
+        && d.gameId is string && isValidId(d.gameId)
+        && d.authorUid is string && isValidId(d.authorUid)
+        && d.authorName is string && d.authorName.size() >= 1 && d.authorName.size() <= 60
+        && d.category in ['discussion', 'guide', 'bug_report', 'announcement']
+        && d.title is string && d.title.size() >= 3 && d.title.size() <= 140
+        && d.body is string && d.body.size() >= 5 && d.body.size() <= 3000
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidLibraryItem(d) {
+      return d.keys().hasAll(['userId', 'gameId', 'gameTitle', 'ownershipStatus', 'installed', 'favorite', 'playtimeMinutes', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['userId', 'gameId', 'gameTitle', 'coverImage', 'logoUrl', 'checksumSha256', 'version', 'lastVerifiedAt', 'ownershipStatus', 'installed', 'favorite', 'playtimeMinutes', 'createdAt', 'updatedAt'])
+        && d.userId is string && isValidId(d.userId)
+        && d.gameId is string && isValidId(d.gameId)
+        && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
+        && (!('coverImage' in d) || (d.coverImage is string && d.coverImage.size() <= 500))
+        && (!('logoUrl' in d) || (d.logoUrl is string && d.logoUrl.size() <= 500))
+        && (!('checksumSha256' in d) || (d.checksumSha256 is string && d.checksumSha256.size() <= 64))
+        && (!('version' in d) || (d.version is string && d.version.size() <= 32))
+        && (!('lastVerifiedAt' in d) || d.lastVerifiedAt is timestamp)
+        && d.ownershipStatus in ['owned', 'wishlist']
+        && d.installed is bool
+        && d.favorite is bool
+        && d.playtimeMinutes is number && d.playtimeMinutes >= 0 && d.playtimeMinutes <= 10000000
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidOrder(d) {
+      return d.keys().hasAll(['userId', 'gameId', 'gameTitle', 'amountUsd', 'currency', 'localAmount', 'paymentMethod', 'paymentStatus', 'receiptCode', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['userId', 'gameId', 'gameTitle', 'amountUsd', 'currency', 'localAmount', 'paymentMethod', 'paymentStatus', 'sellerUid', 'developerCoinsEarned', 'discountCode', 'receiptCode', 'createdAt', 'updatedAt'])
+        && d.userId is string && isValidId(d.userId)
+        && d.gameId is string && isValidId(d.gameId)
+        && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
+        && d.amountUsd is number && d.amountUsd >= 0 && d.amountUsd <= 299.99
+        && d.currency in ['USD', 'KES', 'NGN', 'ZAR', 'EUR']
+        && d.localAmount is number && d.localAmount >= 0 && d.localAmount <= 1000000
+        && d.paymentMethod in ['free', 'wallet_balance', 'card_sandbox', 'mpesa_sandbox']
+        && d.paymentStatus in ['claimed', 'paid', 'sandbox_confirmed', 'refund_requested', 'refunded']
+        && (!('sellerUid' in d) || (d.sellerUid is string && isValidId(d.sellerUid)))
+        && (!('developerCoinsEarned' in d) || (d.developerCoinsEarned is number && d.developerCoinsEarned >= 0 && d.developerCoinsEarned <= 30000))
+        && (!('discountCode' in d) || (d.discountCode is string && d.discountCode.size() <= 32))
+        && d.receiptCode is string && d.receiptCode.size() >= 4 && d.receiptCode.size() <= 40
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidReport(d) {
+      return d.keys().hasAll(['reporterUid', 'targetType', 'targetId', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['reporterUid', 'targetType', 'targetId', 'reason', 'details', 'status', 'createdAt', 'updatedAt'])
+        && d.reporterUid is string && isValidId(d.reporterUid)
+        && d.targetType in ['game', 'review', 'post', 'user']
+        && d.targetId is string && isValidId(d.targetId)
+        && d.reason is string && d.reason.size() >= 3 && d.reason.size() <= 100
+        && (!('details' in d) || (d.details is string && d.details.size() <= 1000))
+        && d.status in ['open', 'reviewed', 'resolved', 'dismissed']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['actorUid', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && d.keys().hasOnly(['actorUid', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && d.actorUid is string && d.actorUid == request.auth.uid && isValidId(d.actorUid)
+        && d.action is string && d.action.size() >= 2 && d.action.size() <= 80
+        && d.targetType is string && d.targetType.size() >= 2 && d.targetType.size() <= 40
+        && d.targetId is string && d.targetId.size() <= 128
+        && d.summary is string && d.summary.size() >= 2 && d.summary.size() <= 300
+        && d.createdAt is timestamp;
+    }
+
+    function isValidPromotion(d) {
+      return d.keys().hasAll(['code', 'discountPercent', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['code', 'discountPercent', 'active', 'label', 'expiresAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.code is string && d.code.size() >= 3 && d.code.size() <= 24 && d.code.matches('^[A-Z0-9\\-]+$')
+        && d.discountPercent is number && d.discountPercent >= 1 && d.discountPercent <= 95
+        && d.active is bool
+        && (!('label' in d) || (d.label is string && d.label.size() <= 80))
+        && (!('expiresAt' in d) || d.expiresAt is timestamp)
+        && d.createdBy is string && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(d) {
+      return d.keys().hasAll(['title', 'body', 'authorUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['title', 'body', 'authorUid', 'authorName', 'category', 'mediaType', 'mediaUrl', 'ctaLabel', 'ctaUrl', 'pinned', 'createdAt', 'updatedAt'])
+        && d.title is string && d.title.size() >= 3 && d.title.size() <= 120
+        && d.body is string && d.body.size() >= 5 && d.body.size() <= 2000
+        && d.authorUid is string && isValidId(d.authorUid)
+        && (!('authorName' in d) || (d.authorName is string && d.authorName.size() <= 60))
+        && (!('category' in d) || d.category in ['news', 'media', 'sale', 'update'])
+        && (!('mediaType' in d) || d.mediaType in ['none', 'image', 'video'])
+        && (!('mediaUrl' in d) || (d.mediaUrl is string && d.mediaUrl.size() <= 600))
+        && (!('ctaLabel' in d) || (d.ctaLabel is string && d.ctaLabel.size() <= 40))
+        && (!('ctaUrl' in d) || (d.ctaUrl is string && d.ctaUrl.size() <= 600))
+        && (!('pinned' in d) || d.pinned is bool)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidFriendRequest(d) {
+      return d.keys().hasAll(['fromUid', 'fromName', 'toUid', 'toName', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['fromUid', 'fromName', 'toUid', 'toName', 'status', 'createdAt', 'updatedAt'])
+        && d.fromUid is string && isValidId(d.fromUid)
+        && d.fromName is string && d.fromName.size() >= 1 && d.fromName.size() <= 60
+        && d.toUid is string && isValidId(d.toUid)
+        && d.toName is string && d.toName.size() >= 1 && d.toName.size() <= 60
+        && d.status in ['pending', 'accepted', 'declined']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidWallet(d) {
+      return d.keys().hasAll(['userId', 'balanceUsd', 'pointsBalance', 'lifetimePointsEarned', 'currency', 'depositsEnabled', 'updatedAt'])
+        && d.keys().hasOnly(['userId', 'balanceUsd', 'pointsBalance', 'lifetimePointsEarned', 'currency', 'depositsEnabled', 'lastTxId', 'updatedAt'])
+        && d.userId is string && isValidId(d.userId)
+        && d.balanceUsd is number && d.balanceUsd >= 0 && d.balanceUsd <= 100000
+        && d.pointsBalance is number && d.pointsBalance >= 0 && d.pointsBalance <= 10000000
+        && d.lifetimePointsEarned is number && d.lifetimePointsEarned >= 0 && d.lifetimePointsEarned <= 10000000
+        && d.currency == 'USD'
+        && d.depositsEnabled == false
+        && (!('lastTxId' in d) || (d.lastTxId is string && isValidId(d.lastTxId)))
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidWalletTx(d) {
+      return d.keys().hasAll(['txId', 'userId', 'txType', 'amountUsd', 'points', 'description', 'refId', 'createdAt'])
+        && d.keys().hasOnly(['txId', 'userId', 'txType', 'amountUsd', 'points', 'description', 'refId', 'createdAt'])
+        && d.txId is string && isValidId(d.txId)
+        && d.userId is string && isValidId(d.userId)
+        && d.txType in ['voucher', 'achievement', 'admin_adjust', 'purchase']
+        && d.amountUsd is number && d.amountUsd >= -1000 && d.amountUsd <= 500
+        && d.points is number && d.points >= -100000 && d.points <= 100000
+        && d.description is string && d.description.size() >= 2 && d.description.size() <= 160
+        && d.refId is string && d.refId.size() <= 128
+        && d.createdAt is timestamp;
+    }
+
+    function isValidDeveloperWallet(d) {
+      return d.keys().hasAll(['developerUid', 'coinsBalance', 'lifetimeCoinsEarned', 'totalSalesCount', 'grossRevenueUsd', 'updatedAt'])
+        && d.keys().hasOnly(['developerUid', 'coinsBalance', 'lifetimeCoinsEarned', 'totalSalesCount', 'grossRevenueUsd', 'lastOrderId', 'updatedAt'])
+        && d.developerUid is string && isValidId(d.developerUid)
+        && d.coinsBalance is number && d.coinsBalance >= 0 && d.coinsBalance <= 100000000
+        && d.lifetimeCoinsEarned is number && d.lifetimeCoinsEarned >= 0 && d.lifetimeCoinsEarned <= 100000000
+        && d.totalSalesCount is number && d.totalSalesCount >= 0 && d.totalSalesCount <= 10000000
+        && d.grossRevenueUsd is number && d.grossRevenueUsd >= 0 && d.grossRevenueUsd <= 100000000
+        && (!('lastOrderId' in d) || (d.lastOrderId is string && isValidId(d.lastOrderId)))
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidDeveloperCoinEvent(d) {
+      return d.keys().hasAll(['orderId', 'developerUid', 'buyerUid', 'gameId', 'gameTitle', 'amountUsd', 'coinsEarned', 'createdAt'])
+        && d.keys().hasOnly(['orderId', 'developerUid', 'buyerUid', 'gameId', 'gameTitle', 'amountUsd', 'coinsEarned', 'createdAt'])
+        && d.orderId is string && isValidId(d.orderId)
+        && d.developerUid is string && isValidId(d.developerUid)
+        && d.buyerUid is string && isValidId(d.buyerUid)
+        && d.gameId is string && isValidId(d.gameId)
+        && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
+        && d.amountUsd is number && d.amountUsd > 0 && d.amountUsd <= 299.99
+        && d.coinsEarned is number && d.coinsEarned > 0 && d.coinsEarned <= 30000
+        && d.createdAt is timestamp;
+    }
+
+    function isValidVoucher(d) {
+      return d.keys().hasAll(['code', 'rewardType', 'walletAmountUsd', 'pointsAmount', 'maxUses', 'usedCount', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['code', 'rewardType', 'walletAmountUsd', 'pointsAmount', 'maxUses', 'usedCount', 'active', 'note', 'expiresAt', 'cardTheme', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.code is string && d.code.size() >= 6 && d.code.size() <= 32 && d.code.matches('^[A-Z0-9\\-]+$')
+        && d.rewardType in ['wallet', 'points', 'both']
+        && d.walletAmountUsd is number && d.walletAmountUsd >= 0 && d.walletAmountUsd <= 500
+        && d.pointsAmount is number && d.pointsAmount >= 0 && d.pointsAmount <= 100000
+        && d.maxUses is number && d.maxUses >= 1 && d.maxUses <= 10000
+        && d.usedCount is number && d.usedCount >= 0 && d.usedCount <= d.maxUses
+        && d.active is bool
+        && (!('note' in d) || (d.note is string && d.note.size() <= 120))
+        && (!('expiresAt' in d) || d.expiresAt is timestamp)
+        && (!('cardTheme' in d) || d.cardTheme in ['lime', 'gold', 'graphite', 'ember'])
+        && d.createdBy is string && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidVoucherRedemption(d) {
+      return d.keys().hasAll(['userId', 'voucherCode', 'walletAmountUsd', 'pointsAmount', 'createdAt'])
+        && d.keys().hasOnly(['userId', 'voucherCode', 'walletAmountUsd', 'pointsAmount', 'createdAt'])
+        && d.userId is string && isValidId(d.userId)
+        && d.voucherCode is string && d.voucherCode.size() >= 6 && d.voucherCode.size() <= 32 && d.voucherCode.matches('^[A-Z0-9\\-]+$')
+        && d.walletAmountUsd is number && d.walletAmountUsd >= 0 && d.walletAmountUsd <= 500
+        && d.pointsAmount is number && d.pointsAmount >= 0 && d.pointsAmount <= 100000
+        && d.createdAt is timestamp;
+    }
+
+    function isAllowedAchievementReward(aid, pts) {
+      return (aid == 'first_claim' && pts == 50)
+        || (aid == 'explorer_3' && pts == 100)
+        || (aid == 'app_runner' && pts == 50)
+        || (aid == 'voucher_redeemed' && pts == 100)
+        || (aid == 'hour_club' && pts == 150)
+        || (aid == 'marathoner' && pts == 300)
+        || (aid == 'first_review' && pts == 75)
+        || (aid == 'community_voice' && pts == 75)
+        || (aid == 'developer_launch' && pts == 200);
+    }
+
+    function isValidUserAchievement(d) {
+      return d.keys().hasAll(['userId', 'achievementId', 'title', 'pointsReward', 'unlockedAt'])
+        && d.keys().hasOnly(['userId', 'achievementId', 'title', 'pointsReward', 'gameId', 'unlockedAt'])
+        && d.userId is string && isValidId(d.userId)
+        && d.achievementId is string && d.achievementId.size() >= 3 && d.achievementId.size() <= 64 && d.achievementId.matches('^[a-z0-9_\\-]+$')
+        && d.title is string && d.title.size() >= 2 && d.title.size() <= 80
+        && d.pointsReward is number && d.pointsReward >= 0 && d.pointsReward <= 500
+        && isAllowedAchievementReward(d.achievementId, d.pointsReward)
+        && (!('gameId' in d) || (d.gameId is string && isValidId(d.gameId)))
+        && d.unlockedAt is timestamp;
+    }
+
+    function isValidGameInvite(d) {
+      return d.keys().hasAll(['fromUid', 'fromName', 'toUid', 'toName', 'gameId', 'gameTitle', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['fromUid', 'fromName', 'fromHandle', 'toUid', 'toName', 'gameId', 'gameTitle', 'message', 'status', 'createdAt', 'updatedAt'])
+        && d.fromUid is string && isValidId(d.fromUid)
+        && d.fromName is string && d.fromName.size() >= 1 && d.fromName.size() <= 60
+        && (!('fromHandle' in d) || (d.fromHandle is string && d.fromHandle.size() <= 32))
+        && d.toUid is string && isValidId(d.toUid)
+        && d.toName is string && d.toName.size() >= 1 && d.toName.size() <= 60
+        && d.gameId is string && isValidId(d.gameId)
+        && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
+        && (!('message' in d) || (d.message is string && d.message.size() <= 240))
+        && d.status in ['pending', 'accepted', 'declined']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll(['userId', 'type', 'title', 'body', 'read', 'createdAt'])
+        && d.keys().hasOnly(['userId', 'fromUid', 'fromName', 'type', 'title', 'body', 'refId', 'gameId', 'read', 'createdAt'])
+        && d.userId is string && isValidId(d.userId)
+        && (!('fromUid' in d) || (d.fromUid is string && isValidId(d.fromUid)))
+        && (!('fromName' in d) || (d.fromName is string && d.fromName.size() <= 60))
+        && d.type in ['game_invite', 'friend_request', 'chat_message', 'game_gift', 'family_invite', 'dev_approved', 'dev_rejected', 'game_approved', 'game_rejected', 'dev_announcement', 'system']
+        && d.title is string && d.title.size() >= 2 && d.title.size() <= 100
+        && d.body is string && d.body.size() >= 2 && d.body.size() <= 320
+        && (!('refId' in d) || (d.refId is string && d.refId.size() <= 128))
+        && (!('gameId' in d) || (d.gameId is string && isValidId(d.gameId)))
+        && d.read is bool
+        && d.createdAt is timestamp;
+    }
+
+    function isValidPlatformLauncherSetting(d) {
+      return d.keys().hasAll(['installerUrl', 'updatedBy', 'updatedAt'])
+        && d.keys().hasOnly(['installerUrl', 'version', 'releaseNotes', 'updatedBy', 'updatedAt'])
+        && d.installerUrl is string
+        && d.installerUrl.size() >= 8
+        && d.installerUrl.size() <= 600
+        && d.installerUrl.matches('^https://.+')
+        && (!('version' in d) || (d.version is string && d.version.size() <= 32))
+        && (!('releaseNotes' in d) || (d.releaseNotes is string && d.releaseNotes.size() <= 240))
+        && d.updatedBy is string && isValidId(d.updatedBy)
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidChatThread(d) {
+      return d.keys().hasAll(['threadId', 'participants', 'participantNames', 'lastMessage', 'lastSenderUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['threadId', 'participants', 'participantNames', 'lastMessage', 'lastSenderUid', 'createdAt', 'updatedAt'])
+        && d.threadId is string && isValidId(d.threadId)
+        && d.participants is list && d.participants.size() == 2
+        && d.participants[0] is string && isValidId(d.participants[0])
+        && d.participants[1] is string && isValidId(d.participants[1])
+        && d.participants[0] != d.participants[1]
+        && d.participantNames is map
+        && d.lastMessage is string && d.lastMessage.size() >= 1 && d.lastMessage.size() <= 240
+        && d.lastSenderUid is string && isValidId(d.lastSenderUid)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(d) {
+      return d.keys().hasAll(['threadId', 'senderUid', 'senderName', 'body', 'createdAt'])
+        && d.keys().hasOnly(['threadId', 'senderUid', 'senderName', 'body', 'createdAt'])
+        && d.threadId is string && isValidId(d.threadId)
+        && d.senderUid is string && isValidId(d.senderUid)
+        && d.senderName is string && d.senderName.size() >= 1 && d.senderName.size() <= 60
+        && d.body is string && d.body.size() >= 1 && d.body.size() <= 1000
+        && d.createdAt is timestamp;
+    }
+
+    function isThreadParticipant(threadId) {
+      return exists(/databases/$(database)/documents/chatThreads/$(threadId))
+        && request.auth.uid in get(/databases/$(database)/documents/chatThreads/$(threadId)).data.participants;
+    }
+
+    function isValidFamilyGroup(d) {
+      return d.keys().hasAll(['ownerUid', 'ownerName', 'name', 'memberUids', 'memberNames', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['ownerUid', 'ownerName', 'name', 'memberUids', 'memberNames', 'createdAt', 'updatedAt'])
+        && d.ownerUid is string && isValidId(d.ownerUid)
+        && d.ownerName is string && d.ownerName.size() >= 1 && d.ownerName.size() <= 60
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 60
+        && d.memberUids is list && d.memberUids.size() >= 1 && d.memberUids.size() <= 5
+        && d.ownerUid in d.memberUids
+        && d.memberNames is map
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidFamilyShare(d) {
+      return d.keys().hasAll(['groupId', 'ownerUid', 'ownerName', 'gameId', 'gameTitle', 'createdAt'])
+        && d.keys().hasOnly(['groupId', 'ownerUid', 'ownerName', 'gameId', 'gameTitle', 'coverImage', 'version', 'createdAt'])
+        && d.groupId is string && isValidId(d.groupId)
+        && d.ownerUid is string && isValidId(d.ownerUid)
+        && d.ownerName is string && d.ownerName.size() >= 1 && d.ownerName.size() <= 60
+        && d.gameId is string && isValidId(d.gameId)
+        && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
+        && (!('coverImage' in d) || (d.coverImage is string && d.coverImage.size() <= 500))
+        && (!('version' in d) || (d.version is string && d.version.size() <= 32))
+        && d.createdAt is timestamp;
+    }
+
+    function isFamilyMember(groupId) {
+      return exists(/databases/$(database)/documents/familyGroups/$(groupId))
+        && request.auth.uid in get(/databases/$(database)/documents/familyGroups/$(groupId)).data.memberUids;
+    }
+
+    function isFamilyOwner(groupId) {
+      return exists(/databases/$(database)/documents/familyGroups/$(groupId))
+        && get(/databases/$(database)/documents/familyGroups/$(groupId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isValidGameGift(d) {
+      return d.keys().hasAll(['fromUid', 'fromName', 'toUid', 'toName', 'gameId', 'gameTitle', 'amountUsd', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['fromUid', 'fromName', 'toUid', 'toName', 'gameId', 'gameTitle', 'coverImage', 'message', 'amountUsd', 'paymentMethod', 'orderId', 'status', 'createdAt', 'updatedAt'])
+        && d.fromUid is string && isValidId(d.fromUid)
+        && d.fromName is string && d.fromName.size() >= 1 && d.fromName.size() <= 60
+        && d.toUid is string && isValidId(d.toUid)
+        && d.toName is string && d.toName.size() >= 1 && d.toName.size() <= 60
+        && d.gameId is string && isValidId(d.gameId)
+        && d.gameTitle is string && d.gameTitle.size() >= 1 && d.gameTitle.size() <= 100
+        && (!('coverImage' in d) || (d.coverImage is string && d.coverImage.size() <= 500))
+        && (!('message' in d) || (d.message is string && d.message.size() <= 240))
+        && d.amountUsd is number && d.amountUsd >= 0 && d.amountUsd <= 299.99
+        && d.paymentMethod in ['free', 'wallet_balance']
+        && (!('orderId' in d) || (d.orderId is string && isValidId(d.orderId)))
+        && d.status in ['pending', 'accepted', 'declined']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    // /admins/{userId}
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (resource == null && isOwner(userId) || isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(userId);
+    }
+
+    // /users/{userId} (public profile without PII)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && ((resource == null && isOwner(userId)) || existing().visibility == 'public' || isOwner(userId) || isAdmin());
+      allow list: if existing().visibility == 'public' || isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && isValidUserProfile(incoming()) && (
+        (isOwner(userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'avatarUrl', 'bio', 'region', 'visibility', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // /users/{userId}/private/{docId} (isolated PII)
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && ((resource == null && isOwner(userId)) || isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isVerified() && isValidId(userId) && isValidId(docId) && isOwner(userId)
+          && isValidUserPrivate(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(userId) && isValidId(docId) && isValidUserPrivate(incoming(), userId) && (
+          (isOwner(userId)
+            && incoming().uid == existing().uid
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'preferredCurrency', 'updatedAt']))
+          || isAdmin()
+        );
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    // Player profiles contain account metadata; the Admin SDK owns all writes.
+    match /playerProfiles/{uid} {
+      allow get, list: if isOwner(uid);
+      allow create, update, delete: if false;
+    }
+
+    // /developers/{developerId}
+    match /developers/{developerId} {
+      allow get: if isValidId(developerId) && ((resource == null && isSignedIn()) || existing().status == 'approved' || isOwner(existing().ownerUid) || isAdmin());
+      allow list: if existing().status == 'approved' || isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(developerId)
+        && isValidDeveloper(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(developerId) && isValidDeveloper(incoming()) && (
+        (isOwner(existing().ownerUid)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().status == existing().status
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['studioName', 'country', 'website', 'bio', 'updatedAt']))
+        || (isAdmin() && incoming().updatedAt == request.time)
+      );
+      allow delete: if isAdmin() && isValidId(developerId);
+    }
+
+    // /games/{gameId}
+    match /games/{gameId} {
+      allow get: if isValidId(gameId) && (existing().approvalStatus == 'approved' || isAdmin() || (isSignedIn() && existing().developerUid == request.auth.uid));
+      allow list: if existing().approvalStatus == 'approved' || isAdmin() || (isSignedIn() && existing().developerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(gameId)
+        && isValidGame(incoming())
+        && incoming().developerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().approvalStatus == 'pending' && incoming().featured == false)
+          || isAdmin()
+        );
+      allow update: if isVerified() && isValidId(gameId) && isValidGame(incoming()) && (
+        (isOwner(existing().developerUid)
+          && incoming().developerUid == existing().developerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().approvalStatus == existing().approvalStatus
+          && incoming().featured == existing().featured
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'summary', 'description', 'releaseKind', 'fileFormat', 'genre', 'regionOrigin', 'isAfrican',
+            'distributionType', 'priceUsd', 'discountPercent', 'coverImage', 'bannerImage', 'logoUrl',
+            'trailerUrl', 'supportedOs', 'minSpecs', 'recSpecs', 'version', 'downloadMethod', 'downloadUrl',
+            'downloadHost', 'checksumSha256', 'fileSizeMb', 'isDirectPackage', 'launcherOnly', 'releaseDate', 'updatedAt'
+          ]))
+        || (isAdmin() && incoming().updatedAt == request.time)
+      );
+      allow delete: if isAdmin() && isValidId(gameId);
+    }
+
+    // /gameReviews/{reviewId}
+    match /gameReviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if existing().gameId is string;
+      allow create: if isVerified() && isValidId(reviewId)
+        && isValidReview(incoming())
+        && incoming().authorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(reviewId) && isValidReview(incoming()) && (
+        (isOwner(existing().authorUid)
+          && incoming().authorUid == existing().authorUid
+          && incoming().gameId == existing().gameId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'recommended', 'title', 'body', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(reviewId) && (isOwner(existing().authorUid) || isAdmin());
+    }
+
+    // /communityPosts/{postId}
+    match /communityPosts/{postId} {
+      allow get: if isValidId(postId);
+      allow list: if existing().gameId is string;
+      allow create: if isVerified() && isValidId(postId)
+        && isValidCommunityPost(incoming())
+        && incoming().authorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(postId) && isValidCommunityPost(incoming()) && (
+        (isOwner(existing().authorUid)
+          && incoming().authorUid == existing().authorUid
+          && incoming().gameId == existing().gameId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'body', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(postId) && (isOwner(existing().authorUid) || isAdmin());
+    }
+
+    // /libraryItems/{itemId}
+    match /libraryItems/{itemId} {
+      allow get: if isSignedIn() && isValidId(itemId) && (resource == null || isOwner(existing().userId) || existing().ownershipStatus == 'wishlist' || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || existing().ownershipStatus == 'wishlist' || isAdmin());
+      allow create: if isVerified() && isValidId(itemId)
+        && isValidLibraryItem(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(itemId) && isValidLibraryItem(incoming()) && (
+        (isOwner(existing().userId)
+          && incoming().userId == existing().userId
+          && incoming().gameId == existing().gameId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['ownershipStatus', 'installed', 'favorite', 'playtimeMinutes', 'logoUrl', 'checksumSha256', 'version', 'lastVerifiedAt', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(itemId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // /orders/{orderId}
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().paymentStatus in ['claimed', 'paid', 'sandbox_confirmed']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().paymentMethod != 'wallet_balance'
+          || (incoming().paymentStatus == 'paid'
+            && incoming().amountUsd > 0
+            && exists(/databases/$(database)/documents/games/$(incoming().gameId))
+            && get(/databases/$(database)/documents/games/$(incoming().gameId)).data.approvalStatus == 'approved'
+            && get(/databases/$(database)/documents/games/$(incoming().gameId)).data.priceUsd > 0
+            && incoming().amountUsd <= get(/databases/$(database)/documents/games/$(incoming().gameId)).data.priceUsd
+            && (
+              (!('discountCode' in incoming())
+                && math.abs(incoming().amountUsd - (get(/databases/$(database)/documents/games/$(incoming().gameId)).data.priceUsd * (1 - get(/databases/$(database)/documents/games/$(incoming().gameId)).data.discountPercent / 100))) <= 0.02)
+              || ('discountCode' in incoming()
+                && exists(/databases/$(database)/documents/promotions/$(incoming().discountCode))
+                && get(/databases/$(database)/documents/promotions/$(incoming().discountCode)).data.active == true
+                && (!('expiresAt' in get(/databases/$(database)/documents/promotions/$(incoming().discountCode)).data)
+                  || request.time < get(/databases/$(database)/documents/promotions/$(incoming().discountCode)).data.expiresAt)
+                && math.abs(incoming().amountUsd - (get(/databases/$(database)/documents/games/$(incoming().gameId)).data.priceUsd * (1 - get(/databases/$(database)/documents/games/$(incoming().gameId)).data.discountPercent / 100) * (1 - get(/databases/$(database)/documents/promotions/$(incoming().discountCode)).data.discountPercent / 100))) <= 0.02)
+            )
+            && incoming().sellerUid == get(/databases/$(database)/documents/games/$(incoming().gameId)).data.developerUid
+            && incoming().developerCoinsEarned == math.round(incoming().amountUsd * 100))
+        );
+      allow update: if isVerified() && isValidId(orderId) && isValidOrder(incoming()) && (
+        (isOwner(existing().userId)
+          && existing().paymentStatus in ['claimed', 'sandbox_confirmed']
+          && incoming().paymentStatus == 'refund_requested'
+          && incoming().userId == existing().userId
+          && incoming().gameId == existing().gameId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'updatedAt']))
+        || (isAdmin() && existing().paymentStatus != 'refunded' && incoming().updatedAt == request.time)
+      );
+      allow delete: if false;
+    }
+
+    // /reports/{reportId}
+    match /reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (isOwner(existing().reporterUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(reportId) && isValidReport(incoming())
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // /auditLogs/{logId}
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // /promotions/{promoId}
+    match /promotions/{promoId} {
+      allow get: if isValidId(promoId) && (existing().active == true || isAdmin());
+      allow list: if existing().active == true || isAdmin();
+      allow create: if isAdmin() && isValidId(promoId) && isValidPromotion(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(promoId) && isValidPromotion(incoming())
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(promoId);
+    }
+
+    // /announcements/{announcementId}
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId);
+      allow list: if existing().title is string;
+      allow create: if isAdmin() && isValidId(announcementId) && isValidAnnouncement(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(announcementId) && isValidAnnouncement(incoming())
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    // /friendRequests/{requestId}
+    match /friendRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (isOwner(existing().fromUid) || isOwner(existing().toUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(requestId) && isValidFriendRequest(incoming()) && (
+        (isOwner(existing().toUid)
+          && existing().status == 'pending'
+          && incoming().status in ['accepted', 'declined']
+          && incoming().fromUid == existing().fromUid
+          && incoming().toUid == existing().toUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(requestId) && (isOwner(existing().fromUid) || isOwner(existing().toUid) || isAdmin());
+    }
+
+    // /wallets/{userId}
+    match /wallets/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && ((resource == null && isOwner(userId)) || isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidWallet(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().balanceUsd == 0
+        && incoming().pointsBalance == 0
+        && incoming().lifetimePointsEarned == 0
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && isValidWallet(incoming()) && (
+        (isOwner(userId)
+          && incoming().userId == existing().userId
+          && incoming().currency == existing().currency
+          && incoming().depositsEnabled == false
+          && incoming().updatedAt == request.time
+          && incoming().lastTxId is string && isValidId(incoming().lastTxId)
+          && incoming().lastTxId != existing().get('lastTxId', '')
+          && !exists(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId))
+          && existsAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId))
+          && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.userId == request.auth.uid
+          && math.abs(incoming().balanceUsd - (existing().balanceUsd + getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.amountUsd)) <= 0.01
+          && incoming().pointsBalance == existing().pointsBalance + getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.points
+          && incoming().diff(existing()).affectedKeys().hasOnly(['balanceUsd', 'pointsBalance', 'lifetimePointsEarned', 'lastTxId', 'updatedAt']))
+        || (isAdmin() && incoming().updatedAt == request.time)
+      );
+      allow delete: if false;
+    }
+
+    // /walletTransactions/{txId}
+    match /walletTransactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(txId)
+        && isValidWalletTx(incoming())
+        && incoming().txId == txId
+        && incoming().createdAt == request.time
+        && (
+          (incoming().txType == 'voucher'
+            && incoming().userId == request.auth.uid
+            && !exists(/databases/$(database)/documents/voucherRedemptions/$(incoming().refId))
+            && existsAfter(/databases/$(database)/documents/voucherRedemptions/$(incoming().refId))
+            && getAfter(/databases/$(database)/documents/voucherRedemptions/$(incoming().refId)).data.userId == request.auth.uid
+            && incoming().amountUsd == getAfter(/databases/$(database)/documents/voucherRedemptions/$(incoming().refId)).data.walletAmountUsd
+            && incoming().points == getAfter(/databases/$(database)/documents/voucherRedemptions/$(incoming().refId)).data.pointsAmount)
+          || (incoming().txType == 'achievement'
+            && incoming().userId == request.auth.uid
+            && incoming().amountUsd == 0
+            && !exists(/databases/$(database)/documents/userAchievements/$(incoming().refId))
+            && existsAfter(/databases/$(database)/documents/userAchievements/$(incoming().refId))
+            && getAfter(/databases/$(database)/documents/userAchievements/$(incoming().refId)).data.userId == request.auth.uid
+            && incoming().points == getAfter(/databases/$(database)/documents/userAchievements/$(incoming().refId)).data.pointsReward)
+          || (incoming().txType == 'purchase'
+            && incoming().userId == request.auth.uid
+            && incoming().amountUsd < 0
+            && incoming().points == 0
+            && !exists(/databases/$(database)/documents/orders/$(incoming().refId))
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().refId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().refId)).data.userId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().refId)).data.paymentMethod == 'wallet_balance'
+            && incoming().amountUsd == -1 * getAfter(/databases/$(database)/documents/orders/$(incoming().refId)).data.amountUsd)
+          || (incoming().txType == 'admin_adjust' && isAdmin())
+        );
+      allow update, delete: if false;
+    }
+
+    // /vouchers/{voucherCode} (NO public list so users cannot enumerate codes)
+    match /vouchers/{voucherCode} {
+      allow get: if isVerified() && isValidId(voucherCode);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(voucherCode)
+        && isValidVoucher(incoming())
+        && incoming().code == voucherCode
+        && incoming().usedCount == 0
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(voucherCode) && isValidVoucher(incoming()) && (
+        (existing().active == true
+          && (!('expiresAt' in existing()) || request.time < existing().expiresAt)
+          && existing().usedCount < existing().maxUses
+          && incoming().usedCount == existing().usedCount + 1
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'updatedAt'])
+          && !exists(/databases/$(database)/documents/voucherRedemptions/$(voucherCode + '_' + request.auth.uid))
+          && existsAfter(/databases/$(database)/documents/voucherRedemptions/$(voucherCode + '_' + request.auth.uid)))
+        || (isAdmin()
+          && incoming().code == existing().code
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time)
+      );
+      allow delete: if isAdmin() && isValidId(voucherCode);
+    }
+
+    // /voucherRedemptions/{redemptionId}
+    match /voucherRedemptions/{redemptionId} {
+      allow get: if isSignedIn() && isValidId(redemptionId) && ((resource == null && redemptionId.matches('^[A-Z0-9\\-]+_' + request.auth.uid + '$')) || isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(redemptionId)
+        && isValidVoucherRedemption(incoming())
+        && incoming().userId == request.auth.uid
+        && redemptionId == incoming().voucherCode + '_' + request.auth.uid
+        && incoming().createdAt == request.time
+        && get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.active == true
+        && (!('expiresAt' in get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data) || request.time < get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.expiresAt)
+        && get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.usedCount < get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.maxUses
+        && getAfter(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.usedCount == get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.usedCount + 1
+        && incoming().walletAmountUsd == get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.walletAmountUsd
+        && incoming().pointsAmount == get(/databases/$(database)/documents/vouchers/$(incoming().voucherCode)).data.pointsAmount;
+      allow update, delete: if false;
+    }
+
+    // /userAchievements/{docId}
+    match /userAchievements/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && ((resource == null && docId.matches('^' + request.auth.uid + '_.*')) || isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(docId)
+        && isValidUserAchievement(incoming())
+        && incoming().userId == request.auth.uid
+        && docId == request.auth.uid + '_' + incoming().achievementId
+        && incoming().unlockedAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // /developerWallets/{developerUid}
+    match /developerWallets/{developerUid} {
+      allow get: if isVerified() && isValidId(developerUid);
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(developerUid) && isValidDeveloperWallet(incoming()) && (
+        (isOwner(developerUid)
+          && incoming().coinsBalance == 0
+          && incoming().lifetimeCoinsEarned == 0
+          && incoming().totalSalesCount == 0
+          && incoming().grossRevenueUsd == 0
+          && incoming().updatedAt == request.time)
+        || (incoming().lastOrderId is string && isValidId(incoming().lastOrderId)
+          && !exists(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId))
+          && existsAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId))
+          && getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.developerUid == developerUid
+          && getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.buyerUid == request.auth.uid
+          && incoming().coinsBalance == getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.coinsEarned
+          && incoming().lifetimeCoinsEarned == getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.coinsEarned
+          && incoming().totalSalesCount == 1
+          && incoming().grossRevenueUsd == getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.amountUsd
+          && incoming().updatedAt == request.time)
+        || (isAdmin() && incoming().updatedAt == request.time)
+      );
+      allow update: if isVerified() && isValidId(developerUid) && isValidDeveloperWallet(incoming()) && (
+        (incoming().developerUid == existing().developerUid
+          && incoming().lastOrderId is string && isValidId(incoming().lastOrderId)
+          && incoming().lastOrderId != existing().get('lastOrderId', '')
+          && !exists(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId))
+          && existsAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId))
+          && getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.developerUid == developerUid
+          && getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.buyerUid == request.auth.uid
+          && incoming().coinsBalance == existing().coinsBalance + getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.coinsEarned
+          && incoming().lifetimeCoinsEarned == existing().lifetimeCoinsEarned + getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.coinsEarned
+          && incoming().totalSalesCount == existing().totalSalesCount + 1
+          && math.abs(incoming().grossRevenueUsd - (existing().grossRevenueUsd + getAfter(/databases/$(database)/documents/developerCoinEvents/$(incoming().lastOrderId)).data.amountUsd)) <= 0.01
+          && incoming().updatedAt == request.time)
+        || (isAdmin() && incoming().updatedAt == request.time)
+      );
+      allow delete: if false;
+    }
+
+    // /developerCoinEvents/{orderId}
+    match /developerCoinEvents/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (isOwner(existing().developerUid) || isOwner(existing().buyerUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().developerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(orderId)
+        && isValidDeveloperCoinEvent(incoming())
+        && incoming().orderId == orderId
+        && incoming().buyerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/orders/$(orderId))
+        && existsAfter(/databases/$(database)/documents/orders/$(orderId))
+        && getAfter(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/orders/$(orderId)).data.paymentMethod == 'wallet_balance'
+        && incoming().developerUid == getAfter(/databases/$(database)/documents/orders/$(orderId)).data.sellerUid
+        && incoming().amountUsd == getAfter(/databases/$(database)/documents/orders/$(orderId)).data.amountUsd
+        && incoming().coinsEarned == getAfter(/databases/$(database)/documents/orders/$(orderId)).data.developerCoinsEarned;
+      allow update, delete: if false;
+    }
+
+    // /gameInvites/{inviteId}
+    match /gameInvites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId) && (isOwner(existing().fromUid) || isOwner(existing().toUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(inviteId)
+        && isValidGameInvite(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(inviteId) && isValidGameInvite(incoming()) && (
+        (isOwner(existing().toUid)
+          && existing().status == 'pending'
+          && incoming().status in ['accepted', 'declined']
+          && incoming().fromUid == existing().fromUid
+          && incoming().toUid == existing().toUid
+          && incoming().gameId == existing().gameId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(inviteId) && (isOwner(existing().fromUid) || isOwner(existing().toUid) || isAdmin());
+    }
+
+    // /notifications/{notificationId}
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().read == false
+        && incoming().createdAt == request.time
+        && (
+          isAdmin()
+          || (incoming().type in ['game_invite', 'friend_request', 'chat_message', 'game_gift', 'family_invite'] && incoming().fromUid == request.auth.uid)
+          || (incoming().type == 'dev_announcement' && incoming().fromUid == request.auth.uid && isApprovedDeveloper())
+        );
+      allow update: if isVerified() && isValidId(notificationId) && isValidNotification(incoming()) && (
+        (isOwner(existing().userId)
+          && incoming().userId == existing().userId
+          && incoming().type == existing().type
+          && incoming().title == existing().title
+          && incoming().body == existing().body
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // /platformSettings/{settingId}
+    match /platformSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'launcher';
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(settingId) && settingId == 'launcher'
+        && isValidPlatformLauncherSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(settingId) && settingId == 'launcher';
+    }
+
+    // /chatThreads/{threadId}
+    match /chatThreads/{threadId} {
+      allow get: if isSignedIn() && isValidId(threadId) && ((resource == null && threadId.matches('.*' + request.auth.uid + '.*')) || request.auth.uid in existing().participants || isAdmin());
+      allow list: if isSignedIn() && (request.auth.uid in existing().participants || isAdmin());
+      allow create: if isVerified() && isValidId(threadId)
+        && isValidChatThread(incoming())
+        && incoming().threadId == threadId
+        && request.auth.uid in incoming().participants
+        && incoming().lastSenderUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(threadId) && isValidChatThread(incoming())
+        && request.auth.uid in existing().participants
+        && incoming().threadId == existing().threadId
+        && incoming().participants == existing().participants
+        && incoming().lastSenderUid == request.auth.uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['participantNames', 'lastMessage', 'lastSenderUid', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(threadId);
+
+      // /chatThreads/{threadId}/messages/{messageId}
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() && isValidId(threadId) && (isThreadParticipant(threadId) || isAdmin());
+        allow create: if isVerified() && isValidId(threadId) && isValidId(messageId)
+          && isValidChatMessage(incoming())
+          && incoming().threadId == threadId
+          && incoming().senderUid == request.auth.uid
+          && isThreadParticipant(threadId)
+          && incoming().createdAt == request.time;
+        allow update, delete: if isAdmin() && isValidId(threadId) && isValidId(messageId);
+      }
+    }
+
+    // /familyGroups/{groupId}
+    match /familyGroups/{groupId} {
+      allow get: if isSignedIn() && isValidId(groupId) && (resource == null || request.auth.uid in existing().memberUids || isAdmin());
+      allow list: if isSignedIn() && (request.auth.uid in existing().memberUids || isAdmin());
+      allow create: if isVerified() && isValidId(groupId)
+        && isValidFamilyGroup(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(groupId) && isValidFamilyGroup(incoming()) && (
+        (isOwner(existing().ownerUid)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'memberUids', 'memberNames', 'updatedAt']))
+        || (request.auth.uid in existing().memberUids
+          && request.auth.uid != existing().ownerUid
+          && !(request.auth.uid in incoming().memberUids)
+          && incoming().memberUids.size() == existing().memberUids.size() - 1
+          && existing().memberUids.hasAll(incoming().memberUids)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().name == existing().name
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(groupId) && (isOwner(existing().ownerUid) || isAdmin());
+
+      // /familyGroups/{groupId}/shares/{gameId}
+      match /shares/{gameId} {
+        allow get, list: if isSignedIn() && isValidId(groupId) && (isFamilyMember(groupId) || isAdmin());
+        allow create: if isVerified() && isValidId(groupId) && isValidId(gameId)
+          && isValidFamilyShare(incoming())
+          && incoming().groupId == groupId
+          && incoming().gameId == gameId
+          && incoming().ownerUid == request.auth.uid
+          && isFamilyMember(groupId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isVerified() && isValidId(groupId) && isValidId(gameId)
+          && (isOwner(existing().ownerUid) || isFamilyOwner(groupId) || isAdmin());
+      }
+    }
+
+    // /gameGifts/{giftId}
+    match /gameGifts/{giftId} {
+      allow get: if isSignedIn() && isValidId(giftId) && (isOwner(existing().fromUid) || isOwner(existing().toUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(giftId)
+        && isValidGameGift(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().toUid != request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().paymentMethod == 'free'
+            && incoming().amountUsd == 0
+            && exists(/databases/$(database)/documents/games/$(incoming().gameId))
+            && get(/databases/$(database)/documents/games/$(incoming().gameId)).data.approvalStatus == 'approved')
+          || (incoming().paymentMethod == 'wallet_balance'
+            && incoming().amountUsd > 0
+            && ('orderId' in incoming())
+            && !exists(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.userId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.paymentMethod == 'wallet_balance'
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.gameId == incoming().gameId
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.amountUsd == incoming().amountUsd)
+        );
+      allow update: if isVerified() && isValidId(giftId) && isValidGameGift(incoming()) && (
+        (isOwner(existing().toUid)
+          && existing().status == 'pending'
+          && incoming().status in ['accepted', 'declined']
+          && incoming().fromUid == existing().fromUid
+          && incoming().toUid == existing().toUid
+          && incoming().gameId == existing().gameId
+          && incoming().amountUsd == existing().amountUsd
+          && incoming().paymentMethod == existing().paymentMethod
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isVerified() && isValidId(giftId) && ((isOwner(existing().fromUid) && existing().status == 'pending') || isAdmin());
+    }
+  }
+}

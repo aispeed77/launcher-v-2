@@ -1,0 +1,6 @@
+{
+  "name": "EXALT",
+  "description": "EXALT is a connected PC gaming storefront, desktop launcher ecosystem, developer publishing portal, and community hub built with African regional support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
