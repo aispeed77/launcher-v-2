@@ -1129,6 +1129,11 @@ async fn google_oauth_login(
     code_verifier: String,
 ) -> Result<FirebaseLoginResult, String> {
     let client_id = env!("EXALT_GOOGLE_OAUTH_CLIENT_ID").trim();
+    eprintln!(
+        "EXALT OAuth diagnostic: client ID present = {}, length = {}",
+        !client_id.is_empty(),
+        client_id.len()
+    );
     let firebase_api_key = env!("EXALT_FIREBASE_API_KEY").trim();
     if client_id.is_empty() || !client_id.ends_with(".apps.googleusercontent.com") {
         return Err("Set EXALT_GOOGLE_OAUTH_CLIENT_ID to the Google OAuth desktop client ID, then rebuild EXALT.".into());
