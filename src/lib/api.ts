@@ -7,3 +7,12 @@ const apiBaseUrl = import.meta.env.DEV || configuredApiUrl === 'same-origin'
 export function exaltApiUrl(path: string): string {
   return `${apiBaseUrl}${path.startsWith('/') ? path : `/${path}`}`;
 }
+
+const configuredNewsApiUrl = String(import.meta.env.VITE_EXALT_NEWS_API_URL || '').trim();
+const newsApiBaseUrl = import.meta.env.DEV || !configuredNewsApiUrl || configuredNewsApiUrl === 'same-origin'
+  ? ''
+  : configuredNewsApiUrl.replace(/\/+$/, '');
+
+export function exaltNewsApiUrl(path: string): string {
+  return `${newsApiBaseUrl}${path.startsWith('/') ? path : `/${path}`}`;
+}

@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { formatKsh } from '../../shared/types.ts';
-import { exaltApiUrl } from '../lib/api.ts';
+import { exaltApiUrl, exaltNewsApiUrl } from '../lib/api.ts';
 import type {
   AfricaNewsItem,
   AnnouncementRecord,
@@ -113,7 +113,7 @@ export function CommunityView({
   async function loadAfricaNews(refresh = false) {
     setNewsLoading(true);
     try {
-      const resp = await fetch(exaltApiUrl(`/api/news/africa${refresh ? '?refresh=1' : ''}`));
+      const resp = await fetch(exaltNewsApiUrl(`/api/news/africa${refresh ? '?refresh=1' : ''}`));
       const data = (await resp.json()) as { items?: AfricaNewsItem[] };
       setAfricaNews(Array.isArray(data.items) ? data.items : []);
     } catch {

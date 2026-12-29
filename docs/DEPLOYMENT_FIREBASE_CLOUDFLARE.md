@@ -20,8 +20,15 @@ No VPS is required. Firebase Auth and Firestore are already provisioned and live
 3. Add environment variables:
    - `FIREBASE_WEB_API_KEY` (public Web API key for Functions token verification)
    - `VITE_EXALT_API_URL` (public HTTPS URL of the Node API; used by uploads, store transactions, and profiles)
+   - `VITE_EXALT_NEWS_API_URL` (set to the same Node API URL; Vercel uses its `/api` service rewrite by default)
    - `R2_PUBLIC_DOMAIN`
    - `WINDOWS_INSTALLER_URL` (set after step 4 below)
+
+## 3a. Vercel App and Firebase Firestore
+
+- Connect this repository to Vercel with the repository root as the project root. `vercel.json` defines the Vite app and FastAPI backend; `/api/news/*` is routed to FastAPI. News requests use the same origin by default. The rest of the app's Node API calls still use `VITE_EXALT_API_URL`.
+- The app's Firestore project and named database are already configured in `firebase-applet-config.json`. Firebase hosts the database separately from Vercel; deploy its security rules with `npx firebase-tools deploy --only firestore:rules --project strange-appliance-k19fm`.
+- `.firebaserc` and `firebase.json` select the existing Firebase project/database. The manual **Deploy Firebase Firestore Rules** GitHub Actions workflow requires a `FIREBASE_SERVICE_ACCOUNT` repository secret with Firestore rules deployment permissions. This deploys rules only; it does not create a database or migrate database documents.
 
 ## 4. GitHub Actions Windows Launcher Build (`EXALT-Setup.exe`)
 1. Push your repo to `main`.

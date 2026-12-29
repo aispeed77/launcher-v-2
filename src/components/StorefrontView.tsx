@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search, Heart, Check, ArrowRight, Download, ExternalLink, Copy } from 'lucide-react';
 import { formatKsh } from '../../shared/types.ts';
-import { exaltApiUrl } from '../lib/api.ts';
+import { exaltApiUrl, exaltNewsApiUrl } from '../lib/api.ts';
 import type { AfricaNewsItem, AnnouncementRecord, GameRecord, LibraryEntry, PromotionRecord } from '../../shared/types.ts';
 import { DISTRIBUTION_LABELS, GAME_GENRES } from '../data/catalog.ts';
 import { formatShortDate, getVideoEmbedUrl, isSafeHttpUrl } from '../lib/media.ts';
@@ -49,7 +49,7 @@ export function StorefrontView({
   async function refreshAfricaWire(force = false) {
     setNewsBusy(true);
     try {
-      const resp = await fetch(exaltApiUrl(`/api/news/africa${force ? '?refresh=1' : ''}`));
+      const resp = await fetch(exaltNewsApiUrl(`/api/news/africa${force ? '?refresh=1' : ''}`));
       const data = (await resp.json()) as { items?: AfricaNewsItem[] };
       setAfricaNews(Array.isArray(data.items) ? data.items : []);
     } catch {
