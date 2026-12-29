@@ -1027,6 +1027,7 @@ struct FirebaseLoginResult {
 
 #[derive(Deserialize)]
 struct GoogleTokenResponse {
+    #[serde(rename = "idToken")]
     id_token: String,
 }
 
@@ -1127,6 +1128,7 @@ fn firebase_refresh_entry() -> Result<keyring::Entry, String> {
 async fn google_oauth_login(
     state: String,
     code_verifier: String,
+    server_url: String,
 ) -> Result<FirebaseLoginResult, String> {
     let client_id = env!("EXALT_GOOGLE_OAUTH_CLIENT_ID").trim();
     eprintln!(
@@ -1156,6 +1158,28 @@ async fn google_oauth_login(
     {
         return Err("Invalid OAuth state or PKCE verifier.".into());
     }
+
+    let backend_base = Url::parse(server_url.trim()).map_err(|_| {
+        "The EXALT API URL is invalid. Please update the launcher and try again.".to_string()
+    })?;
+    let local_backend = backend_base.scheme() == "http"
+        && matches!(
+            backend_base.host_str(),
+            Some("localhost") | Some("127.0.0.1")
+        );
+    if (backend_base.scheme() != "https" && !local_backend)
+        || backend_base.host_str().is_none()
+        || !backend_base.username().is_empty()
+        || backend_base.password().is_some()
+        || backend_base.path() != "/"
+        || backend_base.query().is_some()
+        || backend_base.fragment().is_some()
+    {
+        return Err("The EXALT API URL must use HTTPS.".into());
+    }
+    let exchange_url = backend_base
+        .join("/api/launcher/auth/google/exchange")
+        .map_err(|_| "Could not prepare the secure EXALT sign-in request.".to_string())?;
 
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -1233,31 +1257,32 @@ async fn google_oauth_login(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("Could not initialize secure sign-in: {error}"))?;
     let token_response = client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("client_id", client_id),
-            ("code", authorization_code.as_str()),
-            ("code_verifier", code_verifier.as_str()),
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", redirect_uri.as_str()),
-        ])
+        .post(exchange_url)
+        .json(&serde_json::json!({
+            "authorizationCode": authorization_code,
+            "codeVerifier": code_verifier,
+            "redirectUri": redirect_uri,
+        }))
         .send()
         .await
         .map_err(|_| {
-            "Could not reach Google to complete sign-in. Check your network and try again."
+            "Could not reach EXALT to complete Google sign-in. Check your network and try again."
                 .to_string()
         })?;
     if !token_response.status().is_success() {
         let status = token_response.status();
-        let body = token_response.text().await.unwrap_or_default();
+        let body = token_response
+            .text()
+            .await
+            .map_err(|_| "EXALT returned an unreadable sign-in error.".to_string())?;
 
         return Err(format!(
-            "Google token exchange failed (HTTP {}): {}",
-            status,
-            body
+            "EXALT Google sign-in exchange failed (HTTP {}): {}",
+            status, body
         ));
     }
     let google_tokens: GoogleTokenResponse = token_response

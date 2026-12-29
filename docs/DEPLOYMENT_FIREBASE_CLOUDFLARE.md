@@ -34,10 +34,11 @@ The Tauri v2 Windows launcher uses Google's system-browser OAuth authorization-c
 ### Firebase and Google setup
 
 1. In Firebase Console, enable **Authentication → Sign-in method → Google** for the project.
-2. In the same Google Cloud project, configure the OAuth consent screen and create an OAuth client of type **Desktop app**. Set its client ID as `EXALT_GOOGLE_OAUTH_CLIENT_ID` for every launcher build. The launcher intentionally does not fall back to the web client ID in `firebase-applet-config.json`. Do not use a client secret in the launcher.
-3. The public Firebase API key and project ID default to `firebase-applet-config.json`. They can be overridden at build time with `EXALT_FIREBASE_API_KEY` and `EXALT_FIREBASE_PROJECT_ID`. These are client settings, not service-account credentials.
-4. For GitHub Actions builds, add repository Variables named `EXALT_GOOGLE_OAUTH_CLIENT_ID`, `EXALT_FIREBASE_API_KEY`, and `EXALT_FIREBASE_PROJECT_ID`. The Windows build workflow fails early if the Desktop OAuth client ID is missing. The client ID must belong to a Desktop app in the Firebase project's Google Cloud project.
-5. Rebuild the launcher whenever these public client settings change. For local Windows builds, set the variables in the shell before running `npm run build` from `launcher`.
+2. In the same Google Cloud project, configure the OAuth consent screen and create an OAuth client of type **Desktop app**. Its public client ID must be the same value used by the launcher and backend. The launcher intentionally does not fall back to the web client ID in `firebase-applet-config.json`.
+3. Configure the Node backend on Cloud Run with `EXALT_GOOGLE_OAUTH_CLIENT_ID` and `EXALT_GOOGLE_OAUTH_CLIENT_SECRET`. Store the client secret in Cloud Run Secret Manager and expose it only to the server process. The backend exchanges the authorization code and PKCE verifier with Google, then returns only the Google ID token; the launcher never receives the client secret or Google refresh/access tokens.
+4. For GitHub Actions launcher builds, add repository Variables named `EXALT_GOOGLE_OAUTH_CLIENT_ID`, `EXALT_FIREBASE_API_KEY`, and `EXALT_FIREBASE_PROJECT_ID`. Do not pass `EXALT_GOOGLE_OAUTH_CLIENT_SECRET` to GitHub Actions or the launcher build. The Windows build workflow validates that the public Desktop OAuth client ID is configured.
+5. The public Firebase API key and project ID default to `firebase-applet-config.json`. They can be overridden at build time with `EXALT_FIREBASE_API_KEY` and `EXALT_FIREBASE_PROJECT_ID`. These are client settings, not service-account credentials.
+6. Deploy the updated Node backend before rebuilding the launcher. For local Windows builds, set the public client settings in the shell before running `npm run build` from `launcher`.
 
 ### Backend identity and profile storage
 

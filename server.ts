@@ -169,6 +169,33 @@ const hashCheckSchema = z.object({
   sha256: z.string().trim().regex(/^[a-fA-F0-9]{64}$/, 'Checksum must be a valid 64-character hex SHA-256 digest.'),
 });
 
+const googleOAuthExchangeSchema = z.object({
+  authorizationCode: z.string().min(1).max(4096),
+  codeVerifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
+  redirectUri: z.string().url().max(256),
+});
+
+function isLoopbackOAuthRedirectUri(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const port = Number(url.port);
+    return (
+      url.protocol === 'http:' &&
+      url.hostname === '127.0.0.1' &&
+      url.pathname === '/' &&
+      !url.search &&
+      !url.hash &&
+      !url.username &&
+      !url.password &&
+      Number.isInteger(port) &&
+      port > 0 &&
+      port <= 65535
+    );
+  } catch {
+    return false;
+  }
+}
+
 // ---- Server-only Firebase config loader (never exposed to clients or launcher) ----
 interface ServerFirebaseConfig {
   apiKey: string;
@@ -1101,6 +1128,75 @@ async function startServer() {
       console.error('Could not approve launcher sign-in:', error);
       res.status(503).json({ error: 'EXALT authentication is temporarily unavailable.' });
     }
+  });
+
+  app.post('/api/launcher/auth/google/exchange', rateLimit(10, 60_000), async (req, res) => {
+    const parsedBody = googleOAuthExchangeSchema.safeParse(req.body);
+    if (!parsedBody.success || !isLoopbackOAuthRedirectUri(parsedBody.data.redirectUri)) {
+      res.status(400).json({ error: 'Invalid Google sign-in request.' });
+      return;
+    }
+
+    const clientId = (process.env.EXALT_GOOGLE_OAUTH_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.EXALT_GOOGLE_OAUTH_CLIENT_SECRET || '').trim();
+    if (!clientId.endsWith('.apps.googleusercontent.com') || !clientSecret) {
+      console.error('Google OAuth exchange is missing server-side client configuration.');
+      res.status(503).json({ error: 'Google sign-in is not configured on EXALT.' });
+      return;
+    }
+
+    let tokenResponse: globalThis.Response;
+    try {
+      tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          code: parsedBody.data.authorizationCode,
+          code_verifier: parsedBody.data.codeVerifier,
+          grant_type: 'authorization_code',
+          redirect_uri: parsedBody.data.redirectUri,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      console.error('Could not reach Google for launcher sign-in:', error);
+      res.status(502).json({ error: 'Google sign-in is temporarily unavailable.' });
+      return;
+    }
+
+    if (!tokenResponse.ok) {
+      console.error(`Google rejected a launcher token exchange (HTTP ${tokenResponse.status}).`);
+      res.status(401).json({ error: 'Google could not verify the sign-in. Please try again.' });
+      return;
+    }
+
+    let tokenPayload: unknown;
+    try {
+      tokenPayload = await tokenResponse.json();
+    } catch (error) {
+      console.error('Google returned invalid launcher token data:', error);
+      res.status(502).json({ error: 'Google returned an invalid sign-in response.' });
+      return;
+    }
+
+    if (
+      !tokenPayload ||
+      typeof tokenPayload !== 'object' ||
+      !('id_token' in tokenPayload) ||
+      typeof tokenPayload.id_token !== 'string' ||
+      !tokenPayload.id_token
+    ) {
+      console.error('Google token response did not contain an ID token.');
+      res.status(502).json({ error: 'Google returned an invalid sign-in response.' });
+      return;
+    }
+
+    res.json({ idToken: tokenPayload.id_token });
   });
 
   app.post('/api/launcher/auth/direct', rateLimit(20, 60_000), async (req, res) => {
