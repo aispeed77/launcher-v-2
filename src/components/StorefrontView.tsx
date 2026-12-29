@@ -115,7 +115,7 @@ export function StorefrontView({
       {/* Hero Banner */}
       {heroGame ? (
         <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111419]">
-          <div className="relative aspect-[16/9] max-h-[540px] w-full md:aspect-[21/9]">
+          <div className="relative aspect-[16/9] min-h-[420px] max-h-[540px] w-full md:aspect-[21/9] lg:min-h-0">
             <GameCover game={heroGame} showTitleFallback={false} />
             <div className="absolute inset-0 bg-gradient-to-t from-[#090B0E] via-[#090B0E]/55 to-transparent" />
             <div className="absolute inset-0 bg-gradient-to-r from-[#090B0E]/90 via-[#090B0E]/45 to-transparent" />
@@ -252,7 +252,7 @@ export function StorefrontView({
               <button
                 key={key}
                 onClick={() => setCollection(key)}
-                className={`rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`min-h-10 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   collection === key
                     ? 'bg-[#B8FF2C] text-[#090B0E]'
                     : 'text-[#98A2B3] hover:text-[#F1F3F5]'
@@ -271,7 +271,7 @@ export function StorefrontView({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search games or studios..."
-                className="w-full rounded-lg border border-white/[0.08] bg-[#111419] py-2 pl-9 pr-3 text-sm text-[#F1F3F5] placeholder:text-[#667085] focus:border-[#B8FF2C] focus:outline-none"
+                className="min-h-10 w-full rounded-lg border border-white/[0.08] bg-[#111419] py-2 pl-9 pr-3 text-sm text-[#F1F3F5] placeholder:text-[#667085] focus:border-[#B8FF2C] focus:outline-none"
               />
             </div>
 
@@ -279,7 +279,7 @@ export function StorefrontView({
               value={genre}
               onChange={(e) => setGenre(e.target.value)}
               aria-label="Filter by genre"
-              className="rounded-lg border border-white/[0.08] bg-[#111419] px-3 py-2 text-xs font-medium text-[#F1F3F5] focus:border-[#B8FF2C] focus:outline-none"
+              className="min-h-10 rounded-lg border border-white/[0.08] bg-[#111419] px-3 py-2 text-xs font-medium text-[#F1F3F5] focus:border-[#B8FF2C] focus:outline-none"
             >
               {GAME_GENRES.map((g) => (
                 <option key={g} value={g}>
@@ -292,7 +292,7 @@ export function StorefrontView({
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as StoreSortOption)}
               aria-label="Sort releases"
-              className="rounded-lg border border-white/[0.08] bg-[#111419] px-3 py-2 text-xs font-medium text-[#F1F3F5] focus:border-[#B8FF2C] focus:outline-none"
+              className="min-h-10 rounded-lg border border-white/[0.08] bg-[#111419] px-3 py-2 text-xs font-medium text-[#F1F3F5] focus:border-[#B8FF2C] focus:outline-none"
             >
               <option value="featured">Sort: Featured</option>
               <option value="newest">Sort: Newest</option>

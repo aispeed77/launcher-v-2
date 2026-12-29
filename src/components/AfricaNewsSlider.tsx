@@ -130,7 +130,7 @@ export function AfricaNewsSlider({
               <button
                 type="button"
                 onClick={() => setPaused((p) => !p)}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/12 bg-[#111419] text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/12 bg-[#111419] text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5] sm:h-9 sm:w-9"
                 aria-label={paused ? 'Resume slideshow' : 'Pause slideshow'}
                 title={paused ? 'Resume slideshow' : 'Pause slideshow'}
               >
@@ -139,7 +139,7 @@ export function AfricaNewsSlider({
               <button
                 type="button"
                 onClick={goPrev}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/12 bg-[#111419] text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/12 bg-[#111419] text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5] sm:h-9 sm:w-9"
                 aria-label="Previous slide"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -147,7 +147,7 @@ export function AfricaNewsSlider({
               <button
                 type="button"
                 onClick={goNext}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/12 bg-[#111419] text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/12 bg-[#111419] text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5] sm:h-9 sm:w-9"
                 aria-label="Next slide"
               >
                 <ChevronRight className="h-4 w-4" />
@@ -158,7 +158,7 @@ export function AfricaNewsSlider({
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#111419] px-3.5 py-2 text-xs font-medium text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5] disabled:opacity-60 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-white/12 bg-[#111419] px-3.5 py-2 text-xs font-medium text-[#D0D5DD] transition-colors hover:border-[#B8FF2C]/50 hover:text-[#F1F3F5] disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
@@ -179,7 +179,7 @@ export function AfricaNewsSlider({
           onMouseEnter={() => setHovered(true)}
           onMouseLeave={() => setHovered(false)}
         >
-          <div className="relative aspect-[16/9] max-h-[460px] w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-[#090B0E] sm:aspect-[21/9]">
+          <div className="relative aspect-[16/9] min-h-[280px] max-h-[460px] w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-[#090B0E] sm:aspect-[21/9] sm:min-h-0">
             {slides.map((slide, idx) => {
               const isActive = idx === activeIndex;
               return (

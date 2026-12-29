@@ -26,6 +26,8 @@ import { DeveloperPortalView } from './components/DeveloperPortalView.tsx';
 import { CommunityView } from './components/CommunityView.tsx';
 import { WalletView } from './components/WalletView.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
+import { getLegalDocument, getLegalPath, LegalView } from './components/LegalView.tsx';
+import type { LegalDocument } from './components/LegalView.tsx';
 
 type NavView = 'store' | 'community' | 'wallet' | 'developers' | 'admin';
 
@@ -61,6 +63,9 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
 
 export default function App() {
   const [view, setView] = useState<NavView>('store');
+  const [legalDocument, setLegalDocument] = useState<LegalDocument | null>(() =>
+    getLegalDocument(window.location.pathname)
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
 
@@ -87,6 +92,12 @@ export default function App() {
   const [pairingMsg, setPairingMsg] = useState('');
   const [pairingDoneName, setPairingDoneName] = useState<string | null>(null);
   const [toast, setToast] = useState('');
+
+  useEffect(() => {
+    const syncLegalPage = () => setLegalDocument(getLegalDocument(window.location.pathname));
+    window.addEventListener('popstate', syncLegalPage);
+    return () => window.removeEventListener('popstate', syncLegalPage);
+  }, []);
 
   const games = useMemo(() => dbGames, [dbGames]);
 
@@ -234,7 +245,18 @@ export default function App() {
 
   function navigate(next: NavView) {
     if (next === 'admin' && !isAdmin) return;
+    if (window.location.pathname !== '/') window.history.pushState({}, '', '/');
+    setLegalDocument(null);
     setView(next);
+    setSelectedGameId(null);
+    setMobileMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function navigateLegal(document: LegalDocument) {
+    const path = getLegalPath(document);
+    if (window.location.pathname !== path) window.history.pushState({}, '', path);
+    setLegalDocument(document);
     setSelectedGameId(null);
     setMobileMenuOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -352,7 +374,7 @@ export default function App() {
     <ErrorBoundary>
       <div className="flex min-h-screen flex-col bg-[#090B0E] text-[#F1F3F5]">
         <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#090B0E]/92 backdrop-blur-md">
-          <div className="mx-auto flex h-[70px] max-w-[1440px] items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
+          <div className="mx-auto flex h-[70px] max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-6 sm:px-6 lg:px-8">
             <button
               onClick={() => navigate('store')}
               className="whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
@@ -417,7 +439,7 @@ export default function App() {
                       {(user.displayName || user.email || 'G').slice(0, 1).toUpperCase()}
                     </span>
                   )}
-                  <span className="max-w-[110px] truncate">{user.displayName?.split(' ')[0] || 'Account'}</span>
+                  <span className="hidden max-w-[110px] truncate sm:inline">{user.displayName?.split(' ')[0] || 'Account'}</span>
                 </button>
               ) : (
                 <button
@@ -430,7 +452,7 @@ export default function App() {
 
               <button
                 onClick={() => setMobileMenuOpen((v) => !v)}
-                className="rounded-lg border border-white/10 p-2 text-[#D0D5DD] md:hidden"
+                className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 text-[#D0D5DD] md:hidden"
                 aria-label="Toggle menu"
               >
                 {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
@@ -467,14 +489,16 @@ export default function App() {
           )}
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pt-8 sm:px-6 lg:px-8">
-          {authError && (
+        <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 pt-5 sm:px-6 sm:pt-8 lg:px-8">
+          {legalDocument ? (
+            <LegalView document={legalDocument} onBack={() => navigate('store')} />
+          ) : authError && (
             <div className="mb-6 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-300">
               {authError}
             </div>
           )}
 
-          {selectedGame ? (
+          {!legalDocument && selectedGame ? (
             <GameDetailView
               game={selectedGame}
               relatedGames={games.filter((g) => g.id !== selectedGame.id && (g.genre === selectedGame.genre || g.isAfrican === selectedGame.isAfrican))}
@@ -494,7 +518,7 @@ export default function App() {
               onOpenWallet={() => navigate('wallet')}
               onNotify={notify}
             />
-          ) : view === 'store' ? (
+          ) : !legalDocument && view === 'store' ? (
             <StorefrontView
               games={games}
               library={library}
@@ -511,23 +535,23 @@ export default function App() {
               onOpenDevelopers={() => navigate('developers')}
               onNotify={notify}
             />
-          ) : view === 'wallet' ? (
+          ) : !legalDocument && view === 'wallet' ? (
             <WalletView
               user={user}
               library={library}
               onRequireSignIn={handleSignIn}
               onWalletUpdated={() => notify('Wallet & points synced.')}
             />
-          ) : view === 'developers' ? (
+          ) : !legalDocument && view === 'developers' ? (
             <DeveloperPortalView
               user={user}
               isAdmin={isAdmin}
               onRequireSignIn={handleSignIn}
               onCatalogChanged={loadCatalog}
             />
-          ) : view === 'admin' && isAdmin && user ? (
+          ) : !legalDocument && view === 'admin' && isAdmin && user ? (
             <AdminDashboardView user={user} onCatalogChanged={loadCatalog} />
-          ) : (
+          ) : !legalDocument ? (
             <CommunityView
               games={games}
               user={user}
@@ -542,13 +566,13 @@ export default function App() {
               onLibraryChanged={() => loadUserData(user)}
               onNotify={notify}
             />
-          )}
+          ) : null}
         </main>
 
         <footer className="mt-8 border-t border-white/[0.08] bg-[#0B0E12]">
           <div className="mx-auto max-w-[1440px] px-4 py-12 sm:px-6 lg:px-8">
             <div className="grid grid-cols-1 gap-10 md:grid-cols-12">
-              <div className="space-y-3 md:col-span-5">
+              <div className="space-y-3 md:col-span-4">
                 <ExaltLogo size={30} wordmarkClassName="text-2xl" />
                 <p className="max-w-sm text-xs leading-relaxed text-[#98A2B3]">
                   PC games and Windows <code className="font-mono text-[#D0D5DD]">.exe</code> apps storefront with wallet-backed KSh pricing, official gift vouchers, Developer Coins, and a standalone desktop launcher.
@@ -573,7 +597,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="space-y-3 md:col-span-4">
+              <div className="space-y-3 md:col-span-3">
                 <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#667085]">Publishing</p>
                 <div className="flex flex-col items-start gap-2.5 text-xs text-[#98A2B3]">
                   <button onClick={() => navigate('developers')} className="transition-colors hover:text-[#F1F3F5]">
@@ -584,11 +608,28 @@ export default function App() {
                   </p>
                 </div>
               </div>
+
+              <div className="space-y-3 md:col-span-2">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#667085]">Policies</p>
+                <div className="flex flex-col items-start gap-2.5 text-xs text-[#98A2B3]">
+                  <a href="/terms-of-use" onClick={(event) => { event.preventDefault(); navigateLegal('terms'); }} className="transition-colors hover:text-[#F1F3F5]">
+                    Terms of Use
+                  </a>
+                  <a href="/privacy-policy" onClick={(event) => { event.preventDefault(); navigateLegal('privacy'); }} className="transition-colors hover:text-[#F1F3F5]">
+                    Privacy Policy
+                  </a>
+                  <a href="/refunds-and-vouchers" onClick={(event) => { event.preventDefault(); navigateLegal('refunds'); }} className="transition-colors hover:text-[#F1F3F5]">
+                    Refunds &amp; Vouchers
+                  </a>
+                  <a href="/community-and-developer-rules" onClick={(event) => { event.preventDefault(); navigateLegal('community'); }} className="transition-colors hover:text-[#F1F3F5]">
+                    Community Rules
+                  </a>
+                </div>
+              </div>
             </div>
 
             <div className="mt-10 flex flex-col items-start justify-between gap-3 border-t border-white/[0.06] pt-6 text-[11px] text-[#667085] sm:flex-row sm:items-center">
               <p>© 2026 EXALT Gaming Platform. All rights reserved.</p>
-              <p className="font-mono text-[#98A2B3]">Currency: Kenyan Shillings (KSh)</p>
             </div>
           </div>
         </footer>

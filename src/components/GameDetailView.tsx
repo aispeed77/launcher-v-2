@@ -400,7 +400,7 @@ export function GameDetailView({
             )}
           </div>
 
-          <div className="flex items-center gap-1 border-b border-white/[0.08]">
+          <div className="flex items-center gap-1 overflow-x-auto border-b border-white/[0.08]">
             {(
               [
                 ['overview', 'Overview & specs'],
@@ -432,8 +432,8 @@ export function GameDetailView({
               {(game.minSpecs || game.recSpecs) && (
                 <div>
                   <h3 className="font-display text-xl font-semibold text-[#F1F3F5]">System requirements</h3>
-                  <div className="mt-4 overflow-hidden rounded-xl border border-white/[0.08] bg-[#111419]">
-                    <table className="w-full text-left text-sm">
+                  <div className="mt-4 overflow-x-auto rounded-xl border border-white/[0.08] bg-[#111419]">
+                    <table className="w-full min-w-[560px] text-left text-sm">
                       <thead>
                         <tr className="border-b border-white/[0.08] text-xs text-[#98A2B3]">
                           <th className="px-4 py-3 font-medium">Component</th>
